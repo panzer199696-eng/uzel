@@ -1,4 +1,4 @@
-"""Трей: мост с ПК, ручная расшифровка, заряд (12.10.2026) — без GUI и Bluetooth.
+"""Трей: мост с ПК, ход расшифровки, заряд (12.10.2026) — без GUI и Bluetooth.
 
 Главный сценарий: владелец выключает кулон руками. Это не авария — иконка
 жёлтая, уведомлений нет, мост не перезапускается. Перезапуск — только если
@@ -134,30 +134,6 @@ def test_bridge_grace_period_after_start():
     assert not tx.bridge_hung(status(), alive=False, started_at=0.0, now=1000.0)
 
 
-# --- итог батча ---
-
-BATCH_OUT = """возвращено в очередь: 0
-склеено обрывков на стыках: 3
-расшифровано реплик: 41
-ошибок расшифровки: 0
-собрано разговоров: 2
-задач выгружено: 1
-"""
-
-
-def test_batch_summary_picks_key_lines():
-    text = tx.batch_summary(BATCH_OUT)
-    assert text == (
-        "Расшифровка готова: расшифровано реплик 41, собрано разговоров 2, "
-        "задач выгружено 1"
-    )
-
-
-def test_batch_summary_shows_errors_and_handles_garbage():
-    assert "ошибок расшифровки 2" in tx.batch_summary("ошибок расшифровки: 2\n")
-    assert "batch.log" in tx.batch_summary("Traceback ...")
-
-
 # --- процессы на подменах ---
 
 
@@ -219,37 +195,6 @@ def test_bridge_process_command_and_lifecycle(tmp_path, monkeypatch):
     assert len(started) == 2 and bridge.restarts == 1 and killed == [started[0]]
     bridge.stop()
     assert not bridge.alive and bridge.started_at is None
-
-
-def test_batch_run_reports_summary_and_logs(tmp_path):
-    calls = []
-
-    def popen(cmd, **kwargs):
-        calls.append(cmd[-1])
-        out = BATCH_OUT if cmd[-1] == "batch" else "возвращено в очередь: 0\n"
-        return FakeProc(cmd, _output=out, **kwargs)
-
-    log_path = tmp_path / "batch.log"
-    run = tx.BatchRun(log_path, popen=popen)
-    done = threading.Event()
-    result = []
-    assert run.start(lambda s: (result.append(s), done.set()))
-    assert done.wait(5)
-    assert calls == ["recover", "batch"]
-    assert "расшифровано реплик 41" in result[0]
-    assert "вручную из трея" in log_path.read_text(encoding="utf-8")
-
-
-def test_batch_run_failure_is_reported(tmp_path):
-    def popen(cmd, **kwargs):
-        raise OSError("нет python")
-
-    run = tx.BatchRun(tmp_path / "batch.log", popen=popen)
-    done = threading.Event()
-    result = []
-    run.start(lambda s: (result.append(s), done.set()))
-    assert done.wait(5)
-    assert result[0].startswith("Расшифровка с ошибкой")
 
 
 def test_tray_state_file_roundtrip(tmp_path):
@@ -358,19 +303,44 @@ def test_tray_texts_in_english():
     assert BatteryAlerts().observe(9) == "Pendant battery 9 % — time to charge"
 
 
-def test_batch_summary_reads_output_of_any_language():
-    """Батч напечатал итог по-русски, а трей уже английский — и наоборот."""
-    from uzel import i18n
-    from uzel.tray_extras import batch_summary
+# --- расшифровка: трей показывает ход и итог, запускает её ядро (1.0.0) ---
 
-    ru_output = "расшифровано реплик: 5\nсобрано разговоров: 2\nзадач выгружено: 1\nошибок расшифровки: 0\n"
-    en_output = "utterances transcribed: 5\nconversations assembled: 2\ntasks exported: 1\ntranscription errors: 2\n"
-    i18n.set_language("en")
-    assert batch_summary(ru_output) == (
-        "Transcription done: utterances transcribed 5, conversations assembled 2, tasks exported 1"
+
+def test_batch_line_shows_stage_and_progress():
+    assert tx.batch_line({}) == "Расшифровать сейчас"
+    assert tx.batch_line({"batch": {"running": False}}) == "Расшифровать сейчас"
+    running = {"batch": {"running": True, "stage": "transcribe", "done": 3, "total": 40}}
+    assert tx.batch_line(running) == "Расшифровываем речь 3/40"
+    assert tx.batch_running(running)
+    # Этап без счёта и этап, которого нет в каталоге, — без цифр и без ключа наружу.
+    assert tx.batch_line({"batch": {"running": True, "stage": "export"}}) == "Пишем заметки"
+    assert tx.batch_line({"batch": {"running": True, "stage": "новый"}}) == "Запускаем расшифровку…"
+
+
+def test_batch_notice_reports_result_once_and_skips_nightly():
+    notice = tx.BatchNotice()
+    done = {"batch": {"running": False, "last": {"summary": "Расшифровка готова: …"}}}
+    assert notice.observe(done) is None  # при старте трея старый итог не объявляем
+    assert notice.observe({"batch": {"running": True, "origin": "manual"}}) is None
+    assert notice.observe(done) == "Расшифровка готова: …"
+    assert notice.observe(done) is None  # один раз
+    # Ночной прогон молчит: будить некого.
+    assert notice.observe({"batch": {"running": True, "origin": "nightly"}}) is None
+    assert notice.observe(done) is None
+    # Старое ядро без ключа batch не ломает трей.
+    assert notice.observe({}) is None
+
+
+def test_tray_notifies_when_batch_finishes(tray):
+    base = status(device=OFF_BY_HAND)
+    tray.apply({**base, "batch": {"running": True, "origin": "manual"}}, now=1000.0)
+    tray.apply(
+        {**base, "batch": {"running": False, "last": {"summary": "Новой речи нет"}}},
+        now=1003.0,
     )
-    i18n.set_language("ru")
-    assert batch_summary(en_output) == (
-        "Расшифровка готова: расшифровано реплик 5, собрано разговоров 2, "
-        "задач выгружено 1, ошибок расшифровки 2"
-    )
+    assert "Новой речи нет" in tray.notes
+
+
+def test_tray_batch_button_survives_dead_core(tray):
+    tray._run_batch()  # по адресу ядра никого нет — уведомление, а не падение
+    assert tray.notes == ["Программа не отвечает — расшифровка не запущена"]

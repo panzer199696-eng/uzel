@@ -203,7 +203,14 @@ pipeline and it says "ALLOWED". A smaller model also works:
 
 ## 8. Pipeline
 
-Two passes, separated on purpose.
+Since 1.0.0 nothing has to be started by hand: the app (`uzel.cmd app`) and
+`uzel.cmd serve` keep audio intake running and start transcription at night by
+themselves (`UZEL_NIGHTLY_AT`, 02:00 by default). Need the text sooner — press
+**“Transcribe now”** in the window, in the tray icon menu or in the phone app.
+To check that everything is in place: `uzel.cmd doctor` or the “System” tab.
+
+The commands below are for debugging and custom setups. There are two passes,
+separated on purpose.
 
 ```powershell
 uzel.cmd worker ingest --loop     # cheap: queue -> VAD -> utterances, no GPU
@@ -213,7 +220,8 @@ uzel.cmd worker recover           # return to the queue what broke off halfway
 
 The night batch stops on the `<UZEL_DATA_DIR>\worker.stop` file and on a time
 limit (`UZEL_WORKER_TIME_LIMIT_S`, one hour by default) — both are checked
-between batches, not after all the work.
+between batches, not after all the work. Two transcriptions never run at once:
+the second exits immediately with code 3 (“already running”).
 
 ## 9. Audio sources
 
@@ -236,6 +244,29 @@ core; addresses and caveats are in
 [bridge/android/README.en.md](../../bridge/android/README.en.md). A ready APK
 is in Releases. The core token is entered under "Settings": if the core
 listens beyond localhost, everything except `/health` answers 401 without it.
+
+### Away from home: audio over mobile data
+
+By default the phone sees the core only on the home Wi‑Fi; once you leave it,
+audio is spooled on the phone and delivered when you return — nothing is lost.
+For notes to appear while you are away from the PC, the phone needs a route to
+the PC over the internet:
+
+1. Put the phone and the PC into one private network: your own
+   WireGuard server, Tailscale, ZeroTier — whatever you already have.
+   The PC gets a stable address in it.
+2. In the app: Settings → "Core address away from home" →
+   `http://<PC address in the VPN>:8770`; "Check" shows which of the two
+   addresses answers.
+3. The core must listen on that interface (`UZEL_HOST=0.0.0.0` and a mandatory
+   `UZEL_API_TOKEN`), and the PC firewall must allow port 8770 from the VPN.
+
+At home the app uses the home address; away it switches to the fallback by
+itself and returns within a minute of rejoining the home network.
+
+> ⚠️ **Do not expose port 8770 to the internet** with router port forwarding:
+> the connection is not encrypted and the token travels in the query string.
+> Encryption comes from the VPN.
 
 ## 10. PC window and autostart
 

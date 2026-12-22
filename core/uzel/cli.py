@@ -14,6 +14,11 @@ uzel worker recover              вернуть прерванное в очер
 uzel worker ingest [--limit N] [--loop] [--interval S]
 uzel worker batch [--batch-size N] [--time-limit S] [--max-batches N]
                    [--close-after S] [--no-export] [--with-transcript]
+                   [--now] [--origin manual|nightly|cli]
+uzel calls import <папка> [--since ГГГГ-ММ-ДД] [--uid …]
+                                  записи звонков из папки диктофона — в очередь
+uzel calls list [--status …]     очередь звонков
+uzel doctor [--json]             проверка установки: что готово, что мешает
 uzel llm-check [--probe] [--json]
                                   чем разбираются разговоры и не уходит ли в облако
 uzel wer <аудио> <эталон>     замер WER на готовой записи
@@ -31,10 +36,11 @@ uzel autostart install|remove|status
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import date, datetime, timedelta
 
-from . import i18n
+from . import __version__, i18n
 from .config import PROJECT_ROOT, Settings, get_settings
 from .i18n import t
 from .logging_setup import setup_logging
@@ -89,7 +95,13 @@ def cmd_search(args, settings: Settings) -> int:
         for score, row in rows:
             people = _speaker_name(storage, row.id)
             mark = f"{score:.2f}  " if score is not None else ""
-            print(f"{mark}{_fmt_time(row.started_at)}  {people}")
+            # 1.2.0: номер разговора — прямо в выдаче, чтобы открыть его `uzel show`.
+            conv = (
+                t("cli.search.conversation", id=row.conversation_id)
+                if row.conversation_id is not None
+                else ""
+            )
+            print(f"{mark}{_fmt_time(row.started_at)}  {people}{conv}".rstrip())
             print(f"    {row.text}")
             print()
     return 0
@@ -425,7 +437,7 @@ def _wer_note(args, settings: Settings, backend_name: str) -> str:
     return t(
         "cli.wer.note",
         vad=t("cli.wer.vad_off") if args.no_vad else t("cli.wer.vad_on"),
-        model=settings.local_model if backend_name == "local" else settings.groq_model,
+        model={"local": settings.local_model, "giga-v4": "GigaAM v4"}.get(backend_name, settings.groq_model),
     )
 
 
@@ -557,11 +569,16 @@ def cmd_serve(args, settings: Settings) -> int:
     except UnsafeHostError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    from .app import create_app
+
+    # services=True: `uzel serve` — полноценное ядро без окна: само ведёт
+    # приём и ночную расшифровку (UZEL_APP_INGEST, UZEL_NIGHTLY_AT).
     uvicorn.run(
-        "uzel.app:app",
+        create_app(settings, services=True),
         host=host,
         port=args.port or settings.port,
         log_level=settings.log_level.lower(),
+        access_log=False,  # токен из строки запроса не должен попадать в журнал
     )
     return 0
 
@@ -582,6 +599,7 @@ def cmd_app(args, settings: Settings) -> int:
         window=not args.no_window,
         tray=not args.no_tray,
         autoclose_s=args.autoclose,
+        services=True,
     )
     return run_app(settings, options)
 
@@ -625,12 +643,13 @@ _INGEST_LINES = (
     "recovered", "chunks", "utterances", "duplicates", "silent", "failed", "undecodable",
 )
 # Порядок строк итога батча. Подписи — cli.batch.<поле>: по ним же трей
-# собирает уведомление (tray_extras.batch_summary), на любом языке.
+# собирается короткий итог прогона (runstate.summary_text).
 BATCH_LINES = (
     "recovered", "stitched", "transcribed", "failed", "batches", "conversations",
     "analysed", "skipped", "nlu_failed", "accepted", "rejected", "notes",
     "raw_notes", "exported_tasks", "expired_tasks", "unloaded", "purged_audio",
-    "purged_chunks",
+    "purged_chunks", "calls_transcribed", "calls_analysed", "calls_empty",
+    "calls_failed", "purged_calls",
 )
 
 
@@ -652,27 +671,152 @@ def cmd_worker(args, settings: Settings) -> int:
     # Импорт внутри функции: `uzel --help` не должен тянуть onnxruntime.
     from .worker import Worker
 
+    from . import runstate
+
     with Worker(settings) as worker:
         if args.action == "recover":
             print(t("cli.worker.recovered", n=worker.recover()))
         elif args.action == "ingest":
             if args.loop:
-                stats = worker.run_ingest(interval_s=args.interval)
+                # Один постоянный приём на каталог данных: второй (старый ярлык
+                # рядом со службой приложения) ждёт, пока первый не уйдёт.
+                lock = runstate.RunLock(runstate.ingest_lock_path(settings.data_dir))
+                if not _wait_ingest_lock(lock, settings, args.interval):
+                    return 0
+                try:
+                    stats = worker.run_ingest(interval_s=args.interval)
+                finally:
+                    lock.release()
             else:
                 stats = worker.ingest_once(limit=args.limit)
             _print_ingest(stats)
         elif args.action == "batch":
-            stats = worker.run_batch(
-                batch_size=args.batch_size,
-                time_limit_s=args.time_limit,
-                max_batches=args.max_batches,
-                close_after_s=args.close_after,
-                export=not args.no_export,
-                # None → флаг расшифровки берётся из настроек.
-                with_transcript=True if args.with_transcript else None,
-            )
+            close_after = args.close_after
+            if args.now and close_after is None:
+                close_after = 0.0  # «сейчас» — закрыть и хвост, не ждать тишины
+            try:
+                from .local_ollama import for_batch
+                origin = "call" if args.only_call else args.origin
+                with runstate.BatchRun(
+                    settings.data_dir, origin=origin, call_id=args.only_call
+                ) as run, for_batch(settings):
+                    stats = worker.run_batch(
+                        batch_size=args.batch_size,
+                        time_limit_s=args.time_limit,
+                        max_batches=args.max_batches,
+                        close_after_s=close_after,
+                        export=not args.no_export,
+                        # None → флаг расшифровки берётся из настроек.
+                        with_transcript=True if args.with_transcript else None,
+                        progress=run.progress,
+                        drain=args.now and not args.only_call,
+                        only_call=args.only_call,
+                    )
+                    run.finish(stats)
+            except runstate.AlreadyRunning:
+                # Две расшифровки на одной видеокарте встают обе.
+                print(t("cli.batch.already_running"))
+                return 3
+            # 1.2.0: после любого прогона сводка за сегодня пересобирается — в
+            # окне и в блоке заметки дня (сбой сводки прогон не роняет).
+            if not args.no_export:
+                from .brief import refresh
+
+                refresh(settings)
             _print_batch(stats)
     return 0
+
+
+def _wait_ingest_lock(lock, settings: Settings, interval: float | None) -> bool:
+    """Ждёт замок постоянного приёма. False — дождались стоп-файла, а не замка."""
+    import time
+
+    pause = max(1.0, interval if interval else settings.worker_poll_interval_s)
+    announced = False
+    while not lock.acquire():
+        if settings.worker_stop_file.exists():
+            return False
+        if not announced:
+            print(t("cli.ingest.waiting_lock"), flush=True)
+            announced = True
+        try:
+            time.sleep(pause)
+        except KeyboardInterrupt:
+            return False
+    return True
+
+
+def cmd_calls(args, settings: Settings) -> int:
+    """1.1.0: записи звонков — импорт папки диктофона и состояние очереди."""
+    if args.action == "import":
+        return _calls_import(args, settings)
+    with Storage(settings.db_path) as storage:
+        rows = storage.list_calls(args.status, limit=args.limit)
+    if not rows:
+        print(t("cli.calls.none"))
+        return 0
+    for row in rows:
+        who = row["person"] or row["name"] or row["number"] or "—"
+        duration = _fmt_duration(row["duration_s"]) if row["duration_s"] is not None else "—"
+        line = (
+            f"{_fmt_time(row['started_at'])}  {row['status']:<11} {row['direction']:<7}"
+            f" {duration:>8}  {who}  [{row['call_id']}]"
+        )
+        if row["status"] == "failed":
+            line += f"  ×{row['attempts']}: {row['error'] or ''}"
+        print(line)
+    return 0
+
+
+def _calls_import(args, settings: Settings) -> int:
+    from pathlib import Path
+
+    from .calls import import_folder
+    from .privacy import build_gate
+
+    folder = Path(args.folder)
+    if not folder.is_dir():
+        print(t("cli.calls.no_folder", path=folder), file=sys.stderr)
+        return 2
+    since = None
+    if args.since:
+        try:
+            since = date.fromisoformat(args.since)
+        except ValueError:
+            print(t("api.err.bad_date", value=repr(args.since)), file=sys.stderr)
+            return 2
+    with Storage(settings.db_path) as storage:
+        stats = import_folder(
+            settings, folder, storage=storage, gate=build_gate(settings), uid=args.uid, since=since
+        )
+    print(
+        t(
+            "cli.calls.imported",
+            queued=stats.queued,
+            duplicates=stats.duplicates,
+            muted=stats.muted,
+            older=stats.older,
+            skipped=stats.skipped,
+        )
+    )
+    return 0
+
+
+def cmd_doctor(args, settings: Settings) -> int:
+    """Проверка установки: что готово, что мешает (те же проверки — в окне)."""
+    from .doctor import MARKS, run_checks, worst
+
+    checks = run_checks(settings)
+    if args.json:
+        print(json.dumps([check.as_dict() for check in checks], ensure_ascii=False, indent=2))
+    else:
+        for check in checks:
+            print(f"{MARKS[check.status]} {check.title}: {check.detail}")
+            if check.hint:
+                print(f"    {check.hint}")
+        print()
+        print(t(f"doctor.verdict.{worst(checks)}"))
+    return 1 if worst(checks) == "fail" else 0
 
 
 # Известные облачные бэкенды: имя настройки → ключ пояснения для человека.
@@ -788,6 +932,7 @@ def _print_llm_check(entries: list[dict], local_ready: bool) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="uzel", description=t("cli.description"))
     parser.add_argument("--log-level", default=None)
+    parser.add_argument("--version", action="version", version=f"uzel {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     search = subparsers.add_parser("search", help=t("cli.help.search"))
@@ -945,6 +1090,18 @@ def build_parser() -> argparse.ArgumentParser:
     worker_batch.add_argument("--max-batches", type=int, default=None)
     worker_batch.add_argument("--close-after", type=float, default=None)
     worker_batch.add_argument(
+        "--now", action="store_true", help=t("cli.help.batch_now")
+    )
+    worker_batch.add_argument(
+        "--origin",
+        choices=("manual", "nightly", "cli"),
+        default="cli",
+        help=t("cli.help.batch_origin"),
+    )
+    worker_batch.add_argument(
+        "--only-call", default=None, metavar="CALL_ID", help=t("cli.help.batch_only_call")
+    )
+    worker_batch.add_argument(
         "--no-export", action="store_true", help=t("cli.help.no_export")
     )
     worker_batch.add_argument(
@@ -953,6 +1110,27 @@ def build_parser() -> argparse.ArgumentParser:
         help=t("cli.help.batch_transcript"),
     )
     worker_batch.set_defaults(func=cmd_worker)
+
+    calls = subparsers.add_parser("calls", help=t("cli.help.calls"))
+    calls_sub = calls.add_subparsers(dest="action", required=True)
+    calls_import = calls_sub.add_parser("import", help=t("cli.help.calls_import"))
+    calls_import.add_argument("folder", help=t("cli.help.calls_folder"))
+    calls_import.add_argument("--since", default=None, help=t("cli.help.calls_since"))
+    calls_import.add_argument("--uid", default="phone-import", help=t("cli.help.calls_uid"))
+    calls_import.set_defaults(func=cmd_calls)
+    calls_list = calls_sub.add_parser("list", help=t("cli.help.calls_list"))
+    calls_list.add_argument(
+        "--status",
+        default=None,
+        choices=("queued", "transcribed", "analysed", "empty", "failed", "muted"),
+        help=t("cli.help.calls_status"),
+    )
+    calls_list.add_argument("--limit", type=int, default=50)
+    calls_list.set_defaults(func=cmd_calls)
+
+    doctor = subparsers.add_parser("doctor", help=t("cli.help.doctor"))
+    doctor.add_argument("--json", action="store_true", help=t("cli.help.json"))
+    doctor.set_defaults(func=cmd_doctor)
 
     llm_check = subparsers.add_parser(
         "llm-check", help=t("cli.help.llm_check")

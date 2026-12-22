@@ -380,12 +380,12 @@ def _create_v1_database(path) -> None:
 
 
 def test_migration_upgrades_v1_database_and_keeps_data(tmp_path):
-    """Ключевой тест приёмки: база версии 1 поднимается до 4, данные целы."""
+    """Ключевой тест приёмки: база версии 1 поднимается до 5, данные целы."""
     path = tmp_path / "uzel.sqlite"
     _create_v1_database(path)
 
     with Storage(path) as store:
-        assert store.schema_version == 4
+        assert store.schema_version == 5
         row = store.get_utterance(1)
         assert row is not None and row.text == "старая реплика"
         assert row.reject_reason is None
@@ -404,7 +404,7 @@ def test_migration_repeated_open_does_not_fail_and_keeps_data(tmp_path):
         first.mark_quality(1, reason="too_short", enforce=True)
 
     with Storage(path) as second:
-        assert second.schema_version == 4
+        assert second.schema_version == 5
         row = second.get_utterance(1)
         assert row.text == "старая реплика"
         assert row.reject_reason == "too_short"
@@ -426,7 +426,7 @@ def test_new_database_immediately_has_version_4_columns(store):
     finally:
         conn.close()
 
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION == 5
     assert "reject_reason" in utterance_cols
     assert "external_id" in utterance_cols
     assert "external_id" in conversation_cols
@@ -614,12 +614,12 @@ def _create_v2_database(path) -> None:
 
 
 def test_migration_upgrades_v2_database_and_keeps_data(tmp_path):
-    """База версии 2 поднимается до 4: колонка said_at появилась, факт цел."""
+    """База версии 2 поднимается до 5: колонка said_at появилась, факт цел."""
     path = tmp_path / "uzel.sqlite"
     _create_v2_database(path)
 
     with Storage(path) as store:
-        assert store.schema_version == 4
+        assert store.schema_version == 5
         rows = store.fact_rows_of(1)
         assert [row["text"] for row in rows] == ["старый факт без времени"]
         assert rows[0]["said_at"] is None
@@ -638,7 +638,7 @@ def test_migration_v2_repeated_open_does_not_fail(tmp_path):
         first.add_fact(1, "факт после первой миграции", said_at=7.0)
 
     with Storage(path) as second:
-        assert second.schema_version == 4
+        assert second.schema_version == 5
         texts = [row["text"] for row in second.fact_rows_of(1)]
         assert texts == ["старый факт без времени", "факт после первой миграции"]
 

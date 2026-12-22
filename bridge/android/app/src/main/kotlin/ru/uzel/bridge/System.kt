@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import ru.uzel.bridge.core.Note
 import ru.uzel.bridge.core.NotesStore
+import ru.uzel.bridge.core.WakeHealth
 import java.io.File
 
 /**
@@ -82,6 +83,27 @@ object Keepalive {
         }
         return appDetailsIntent(context)
     }
+
+    /** Настройки батареи приложения: на ColorOS — её страница, иначе — снятие ограничений. */
+    fun batterySettingsIntent(context: Context): Intent = when {
+        WakeHealth.vendor(Build.MANUFACTURER) == WakeHealth.Vendor.OPPO -> colorOsBatteryIntent(context)
+        !ignoresBatteryOptimizations(context) -> batteryIntent(context)
+        else -> appDetailsIntent(context)
+    }
+
+    /** Где на этом телефоне включается автозапуск — строка под производителя. */
+    fun autostartHintRes(): Int = when (WakeHealth.vendor(Build.MANUFACTURER)) {
+        WakeHealth.Vendor.OPPO -> R.string.autostart_hint_oppo
+        WakeHealth.Vendor.XIAOMI -> R.string.autostart_hint_xiaomi
+        WakeHealth.Vendor.HUAWEI -> R.string.autostart_hint_huawei
+        WakeHealth.Vendor.VIVO -> R.string.autostart_hint_vivo
+        WakeHealth.Vendor.SAMSUNG -> R.string.autostart_hint_samsung
+        WakeHealth.Vendor.OTHER -> R.string.autostart_hint_other
+    }
+
+    /** Прошивка из тех, что режут запуск в фоне без отдельного разрешения. */
+    fun vendorRestrictsAutostart(): Boolean =
+        WakeHealth.vendor(Build.MANUFACTURER) != WakeHealth.Vendor.OTHER
 
     fun canPostNotifications(context: Context): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||

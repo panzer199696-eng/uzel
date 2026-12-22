@@ -239,3 +239,49 @@ def test_console_streams_left_alone(tmp_path):
     _ensure_streams(tmp_path / "app.log")
     assert sys.stdout is before
     assert not (tmp_path / "app.log").exists()
+
+
+# --- запуск: повтор и ротация журнала (1.0.0) ---
+
+
+def test_start_is_retried_only_when_core_not_ready():
+    from uzel.desktop import NOT_READY, run_with_retries
+
+    codes = iter([NOT_READY, NOT_READY, 0])
+    calls = []
+    assert run_with_retries(lambda: calls.append(1) or next(codes), pause_s=0) == 0
+    assert len(calls) == 3
+    # Занятый порт (код 1) повтором не лечится — сразу наружу.
+    calls.clear()
+    assert run_with_retries(lambda: calls.append(1) or 1, pause_s=0) == 1
+    assert len(calls) == 1
+    # Не поднялось ни разу — честный код ошибки, а не вечный цикл.
+    assert run_with_retries(lambda: NOT_READY, attempts=2, pause_s=0) == NOT_READY
+
+
+def test_big_app_log_is_rotated_on_start(tmp_path, monkeypatch):
+    import sys
+
+    from uzel import desktop
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(desktop, "LOG_ROTATE_BYTES", 10)
+    log = tmp_path / "logs" / "app.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("старый журнал длиннее десяти байт", encoding="utf-8")
+    desktop._ensure_streams(log)
+    print("новая строка")
+    sys.stdout.flush()
+    assert "старый журнал" in (tmp_path / "logs" / "app.log.1").read_text(encoding="utf-8")
+    assert log.read_text(encoding="utf-8").strip() == "новая строка"
+    sys.stdout.close()
+
+
+def test_httpx_polling_does_not_flood_the_log():
+    import logging
+
+    from uzel.logging_setup import setup_logging
+
+    setup_logging("INFO")
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING

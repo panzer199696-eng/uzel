@@ -85,6 +85,8 @@ class Settings(BaseSettings):
     groq_timeout_s: float = 120.0
 
     local_model: str = "large-v3"
+    # Включается при наличии проверенных весов в local_model_dir/giga-v4.
+    local_giga_enabled: bool = True
     # Папка с выгруженной моделью: существование local_model_dir/local_model
     # исключает выход в сеть при загрузке.
     local_model_dir: Path | None = Path.home() / "models-whisper"
@@ -206,9 +208,42 @@ class Settings(BaseSettings):
     worker_poll_interval_s: float = 5.0  # пауза дешёвого прохода между опросами очереди
     worker_claim_limit: int = 32  # сколько фрагментов берём за один опрос
 
+    # --- службы приложения (1.0.0) ---
+    # Приложение (окно/трей и `uzel serve`) само держит приём: очередь → реплики.
+    # False — приём ведёте сами (`uzel worker ingest --loop`).
+    app_ingest: bool = True
+    # Время ночной расшифровки, ЧЧ:ММ. Пусто или off — приложение её не запускает
+    # (тогда — кнопкой «Расшифровать сейчас» или своим планировщиком).
+    nightly_at: str | None = "02:00"
+
     # VRAM 6 ГБ не держит whisper и LLM одновременно: ночной батч работает
     # в два такта — вся расшифровка, выгрузка whisper, весь разбор.
     worker_unload_between_phases: bool = True
+
+    # --- звонки с телефона (1.1.0) ---
+    # Предел одной записи на приёме: больше — 413. Час разговора в mp3 24 кбит/с
+    # — около 11 МБ, так что 100 МБ — с большим запасом под m4a и wav.
+    calls_max_bytes: int = 100 * 1024 * 1024
+    # Меньше стольких знаков текста — звонок «пустой», модель разбора не зовём:
+    # «Алло, да, перезвоню» хвостов не даёт.
+    calls_min_chars: int = 20
+    # Предел длины одной реплики звонка, с. Длиннее — режется по самой длинной
+    # паузе у границы (нет пауз — по границе): звонок без пауз иначе уходит в
+    # whisper одним куском на 10 минут. 0 — не резать. Кулона не касается.
+    calls_max_utterance_s: float = 60.0
+    # Телефон раньше отчитывался, а теперь молчит дольше стольких часов
+    # (ночь 23:00–08:00 не в счёт) — предупреждение в doctor, окне и трее.
+    bridge_silence_alert_h: float = 3.0
+
+    # --- 1.2.0: пульс, быстрая дорожка, утренняя сводка ---
+    # Резерв «нет отчётов телефона» уходит ТОЛЬКО в этот чат (личный), а не в
+    # общий чат сводок telegram_chat_id. Не задан — резерва нет (раунд 4, правка 9).
+    alert_telegram_chat_id: str | None = None
+    # Меньше стольких МиБ свободной видеопамяти — разбор не стартует, причина
+    # «видеокарта занята». whisper large-v3 int8_float16 берёт ~1960 МиБ.
+    gpu_min_free_mb: int = 2300
+    # Когда готовить утреннюю сводку в Obsidian. Пусто или off — не готовить.
+    brief_at: str | None = "09:30"
 
     # --- совместимость с приложением Omi (P8) ---
     omi_enabled: bool = True  # False → раздел /omi не монтируется вовсе
@@ -228,6 +263,11 @@ class Settings(BaseSettings):
     @property
     def audio_dir(self) -> Path:
         return self.data_dir / "audio"
+
+    @property
+    def calls_dir(self) -> Path:
+        """Записи звонков как пришли с телефона, по файлу на ``call_id``."""
+        return self.data_dir / "calls"
 
     @property
     def qdrant_path(self) -> Path:

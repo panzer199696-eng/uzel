@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
-from . import i18n
+from . import i18n, task_focus
 from .i18n import t
 from .llm import LlmError, LlmLocalFused, LlmRouter
 
@@ -178,6 +178,16 @@ _DUE_MONTHS = [
 _HAS_NUMBER = re.compile(r"\d")
 
 
+def _patterns(key):
+    return [re.compile(pattern, re.IGNORECASE) for pattern in i18n.data_all(key)]
+
+
+_DATE_REVISION = _patterns("nlu.date_revision")
+_NEGATION = _patterns("nlu.negation")
+_NOT_PLANNED = _patterns("nlu.not_planned")
+_NEGATIVE_TASK = _patterns("nlu.negative_task")
+
+
 def resolve_due(quote: str, day: date | None) -> date | None:
     """Срок по словам цитаты от даты записи; ``None``, если слов нет или они спорят.
 
@@ -188,6 +198,24 @@ def resolve_due(quote: str, day: date | None) -> date | None:
     """
     if day is None or not quote:
         return None
+    found = _date_options(quote, day)
+    if len(found) > 1:
+        # После явной поправки тот же человек повторил то же действие с новым сроком.
+        # Без повтора последняя дата может относиться к другому делу.
+        corrections = [m for pattern in _DATE_REVISION for m in pattern.finditer(quote)]
+        if corrections:
+            marker = max(corrections, key=lambda match: match.start())
+            first, last = quote[:marker.start()], quote[marker.end():]
+            action = re.split(r"[.!?]+", last.strip(" .!?"))[-1]
+            words = _content_words(first)
+            amended = _content_words(action)
+            if (not any(p.search(" ".join(_words(action))) for p in _NEGATION)
+                    and len(amended) >= 2 and amended[:2] == words[:2]):
+                found = _date_options(action, day)
+    return found.pop() if len(found) == 1 else None
+
+
+def _date_options(quote: str, day: date) -> set[date]:
     found: set[date] = set()
     for pattern, days in _DUE_RELATIVE:
         if pattern.search(quote):
@@ -200,7 +228,7 @@ def resolve_due(quote: str, day: date | None) -> date | None:
             if pattern.search(quote):
                 year = day.year if month >= day.month else day.year + 1
                 found.add(date(year, month, calendar.monthrange(year, month)[1]))
-    return found.pop() if len(found) == 1 else None
+    return found
 
 
 def _due(raw: Any, quote: str, day: date | None) -> str | None:
@@ -216,6 +244,10 @@ def _due(raw: Any, quote: str, day: date | None) -> str | None:
         return None
     if day and not (day <= when <= day + timedelta(days=366)):
         return None
+    if day and not _HAS_NUMBER.search(quote):
+        alternatives = _date_options(quote, day)
+        if len(alternatives) > 1 and when not in alternatives:
+            return None
     return due
 
 
@@ -246,11 +278,23 @@ def strict_items(
         if not text or len(set(_content_words(text))) < MIN_TASK_WORDS or not ok(item):
             continue
         quote = str(item.get("quote"))
+        # Решение об отказе уже попадёт в факты. Не дублируем его отрицательной
+        # задачей по той же цитате. Поручение отменить заказ сохраняется.
+        words = _words(quote)
+        if (any(p.search(" ".join(_words(text))) for p in _NEGATIVE_TASK)
+                and any(p.search(" ".join(words)) for p in _NOT_PLANNED)
+                and any(isinstance(d, dict) and _clean(d.get("text"))
+                        and _words(str(d.get("quote") or "")) == words
+                        for d in payload.get("decisions") or [])):
+            continue
+        bucket = task_focus.classify(text, quote, source, item.get("category"))
+        if bucket == "skip":
+            continue
         tasks.append(
             NluTask(
-                text=text,
+                text=text, bucket=bucket,
                 assignee=_clean(item.get("owner") or item.get("assignee")),
-                due=_due(item.get("due"), quote, day),
+                due=None if task_focus.unrelated_date(text, quote) else _due(item.get("due"), quote, day),
                 quote=quote,
             )
         )
@@ -289,6 +333,7 @@ class NluTask:
     due: str | None = None
     # цитата-основание (схема v2): в базу не пишется, нужна проверке задачи
     quote: str | None = field(default=None, compare=False)
+    bucket: str = "main"
 
 
 @dataclass(frozen=True)
@@ -504,7 +549,9 @@ class NluProcessor:
                     seen_facts.add(key)
                     facts.append(fact)
             for task in parsed.tasks:
-                key = (task.text, task.assignee, task.due)
+                if len(chunks) > 1 and task.quote and task_focus.classify(task.text,task.quote,transcript) == "skip":
+                    continue
+                key = (task_focus.key(task.text), task.assignee, task.due)
                 if key not in seen_tasks:
                     seen_tasks.add(key)
                     tasks.append(task)
@@ -576,6 +623,7 @@ class NluProcessor:
             if day
             else t("nlu.weekday_unknown", lang=self.lang),
         )
+        system += "\n" + t("nlu.prompt.focus", lang=self.lang)
         # Словарь владельца — здесь, а не в whisper: hotwords в faster-whisper на
         # боевых записях 30.10.2026 заменили живую реплику списком слов. Модель
         # разбора видит расшифровку целиком и стереть речь не может.
@@ -695,6 +743,209 @@ class NluProcessor:
             return " ".join(summaries)
         return merged
 
+    def analyse_call(
+        self,
+        transcript: str,
+        *,
+        person: str | None,
+        allow_cloud: bool = False,
+        day: date | None = None,
+    ) -> CallResult:
+        """Разбор звонка: итог в 1–2 фразы и обязательства ``{owner, text, quote, due}``.
+
+        Реплики не размечены по говорящим (диктофон смешивает голоса в один
+        канал) — промпт говорит модели, что это разговор владельца с ``person``.
+        Длинный звонок режется на куски, как разговор кулона; итоги сводятся.
+        """
+        transcript = (transcript or "").strip()
+        if not transcript:
+            raise NluError("пустая расшифровка")
+        if task_focus.service_only(transcript):
+            return CallResult(summary=t("nlu.call.no_dialog", lang=self.lang))
+        weekdays = i18n.data("nlu.weekdays", lang=self.lang)
+        system = t(
+            "nlu.prompt.call",
+            lang=self.lang,
+            role=self.user_role,
+            person=person or t("nlu.call.person_unknown", lang=self.lang),
+            date=day.isoformat() if day else t("nlu.date_unknown", lang=self.lang),
+            weekday=weekdays[day.weekday()] if day else t("nlu.weekday_unknown", lang=self.lang),
+        )
+        if self.user_vocab:
+            system += "\n" + t("nlu.prompt.vocab", lang=self.lang, vocab=self.user_vocab)
+
+        summaries: list[str] = []
+        system += "\n" + t("nlu.prompt.focus", lang=self.lang)
+        commitments: list[CallCommitment] = []
+        seen: set[tuple[str, str, str | None]] = set()
+        backend = model = ""
+        last_error: Exception | None = None
+        for chunk in self._split_chunks(transcript):
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": chunk},
+            ]
+            for attempt in (1, 2):
+                try:
+                    answer = self.router.complete(
+                        messages, allow_cloud=allow_cloud, json_mode=True, max_tokens=NLU_MAX_TOKENS
+                    )
+                except LlmLocalFused:
+                    raise
+                except LlmError as exc:
+                    raise NluError(f"модель недоступна: {exc}") from exc
+                try:
+                    payload = extract_json(answer.text)
+                    summary = str(payload.get("summary") or "").strip()
+                    if not summary:
+                        raise NluError("в ответе модели нет summary")
+                except NluError as exc:
+                    last_error = exc
+                    log.warning("звонок, попытка %d: ответ не прошёл проверку — %s", attempt, exc)
+                    messages = [
+                        *messages,
+                        {"role": "assistant", "content": answer.text[:2000]},
+                        {"role": "user", "content": t("nlu.prompt.retry", lang=self.lang)},
+                    ]
+                    continue
+                if not backend:
+                    backend, model = answer.backend, answer.model
+                summaries.append(summary)
+                for item in strict_commitments(payload, chunk, day):
+                    if len(chunk) < len(transcript) and task_focus.classify(item.text,item.quote,transcript) == "skip":
+                        continue
+                    key = (item.owner, task_focus.key(item.text), item.due)
+                    if key not in seen:
+                        seen.add(key)
+                        commitments.append(item)
+                break
+
+        if not summaries:
+            raise NluError(f"разбор звонка не удался: {last_error}")
+        summary = (
+            summaries[0]
+            if len(summaries) == 1
+            else self._merge_summaries(summaries, allow_cloud=allow_cloud)
+        )
+        return CallResult(summary=summary, commitments=commitments, backend=backend, model=model)
+
+
+# ---------------------------------------------------------------- звонки (1.1.0)
+
+CALL_OWNERS = ("me", "them")
+
+
+@dataclass(frozen=True)
+class CallCommitment:
+    """Обязательство из звонка: кто должен (``me``/``them``), что, цитата, срок."""
+
+    owner: str
+    text: str
+    quote: str = field(default="", compare=False)
+    due: str | None = None
+    bucket: str = "main"
+
+
+@dataclass(frozen=True)
+class CallResult:
+    summary: str
+    commitments: list[CallCommitment] = field(default_factory=list)
+    backend: str = ""
+    model: str = ""
+
+
+_DATE_ACK = [re.compile(pattern) for pattern in i18n.data_all("nlu.date_ack")]
+_DATE_TASK = [re.compile(pattern) for pattern in i18n.data_all("nlu.date_task")]
+_CONFIRM_REQUEST = [re.compile(pattern) for pattern in i18n.data_all("nlu.confirm_request")]
+
+
+def _date_already_agreed(text: str, quote: str, source: str) -> bool:
+    """Не превращать «Хорошо, в пятницу» в поручение ещё раз подтвердить ту же дату.
+
+    Только короткий ответ на сообщение с той же датой. При вопросе, просьбе,
+    неоднозначной цитате или явном действии не вмешиваемся.
+    """
+    task = " ".join(_words(text))
+    if not any(pattern.fullmatch(task) for pattern in _DATE_TASK):
+        return False
+    reply = " ".join(_words(quote))
+    marker = next((match[1] for p in _DATE_ACK if (match := p.fullmatch(reply))), None)
+    if not marker:
+        return False
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    indices = [i for i, line in enumerate(lines) if " ".join(_words(line.split(":", 1)[-1])) == reply]
+    if len(indices) != 1 or indices[0] == 0:
+        return False
+    previous = lines[indices[0] - 1].lower()
+    if "?" in previous or any(pattern.search(previous) for pattern in _CONFIRM_REQUEST):
+        return False
+    return marker in _words(previous)
+
+
+def strict_commitments(
+    payload: dict[str, Any], source: str, day: date | None
+) -> list[CallCommitment]:
+    """Обязательства звонка, подтверждённые расшифровкой — теми же средствами,
+    что задачи кулона: цитата сверяется ``grounding``, срок считает ``resolve_due``.
+
+    Нет цитаты в расшифровке, неизвестно чьё, пустое по смыслу — отбрасывается:
+    лучше пропустить сомнительный хвост, чем выдумать.
+    """
+    result: list[CallCommitment] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for item in payload.get("commitments") or []:
+        if not isinstance(item, dict):
+            continue
+        text = _clean(item.get("text"))
+        owner = (_clean(item.get("owner")) or "").lower()
+        quote = str(item.get("quote") or "").strip()
+        if not text or owner not in CALL_OWNERS:
+            continue
+        if len(set(_content_words(text))) < MIN_TASK_WORDS:
+            continue
+        if grounding(quote, source) < GROUND_MIN:
+            continue
+        if _date_already_agreed(text, quote, source):
+            continue
+        bucket = task_focus.classify(text, quote, source, item.get("category"))
+        if bucket == "skip":
+            continue
+        due = None if task_focus.unrelated_date(text, quote) else _due(item.get("due"), quote, day)
+        key = (owner, task_focus.key(text), due)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(CallCommitment(owner=owner, text=text, quote=quote, due=due, bucket=bucket))
+    return result
+
+
+def store_call_result(storage, conversation_id: int, result: CallResult) -> int:
+    """Хвосты звонка в ``tasks`` (``status='new'``, ``source='call'``) и итог в разговор.
+
+    Идемпотентна, как ``store_result``: повторный разбор того же звонка не
+    удваивает хвосты. Возвращает число записанных.
+    """
+    known = {
+        (row["owner"], task_focus.key(row["text"]), row["due"]) for row in storage.tasks_of(conversation_id, include_secondary=True)
+    }
+    written = 0
+    for item in result.commitments:
+        key = (item.owner, task_focus.key(item.text), item.due)
+        if key in known:
+            continue
+        storage.add_task(
+            conversation_id,
+            item.text,
+            due=item.due,
+            owner=item.owner,
+            source="call",
+            status=item.bucket if item.bucket in task_focus.SECONDARY else "new",
+        )
+        known.add(key)
+        written += 1
+    storage.close_conversation(conversation_id, summary=result.summary)
+    return written
+
 
 def store_result(
     storage,
@@ -737,15 +988,16 @@ def store_result(
         known_facts.add(text)
 
     known_tasks = {
-        (row["text"], row["assignee"], row["due"])
-        for row in storage.tasks_of(conversation_id)
+        (task_focus.key(row["text"]), row["assignee"], row["due"])
+        for row in storage.tasks_of(conversation_id, include_secondary=True)
     }
     for task in result.tasks:
-        key = (task.text, task.assignee, task.due)
+        key = (task_focus.key(task.text), task.assignee, task.due)
         if key in known_tasks:
             continue
         storage.add_task(
-            conversation_id, task.text, assignee=task.assignee, due=task.due
+            conversation_id, task.text, assignee=task.assignee, due=task.due,
+            status=task.bucket if task.bucket in task_focus.SECONDARY else "open",
         )
         known_tasks.add(key)
 

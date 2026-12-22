@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -33,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.withStyle
@@ -47,7 +47,7 @@ fun SearchScreen(vm: AppViewModel) {
     val state = vm.search
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
@@ -62,7 +62,7 @@ fun SearchScreen(vm: AppViewModel) {
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(28.dp),
+                shape = InstrumentRadius,
                 modifier = Modifier.fillMaxWidth(),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { vm.runSearch() }),
@@ -94,9 +94,9 @@ fun SearchScreen(vm: AppViewModel) {
                     } else {
                         stringResource(R.string.search_found, result.hits.size, result.origin)
                     },
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
                 )
             }
             items(result.hits, key = { it.utteranceId }) { hit ->
@@ -112,16 +112,18 @@ private fun HitCard(hit: SearchHit, query: String, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
         enabled = hit.conversationId != null,
-        shape = RoundedCornerShape(24.dp),
-        color = scheme.surfaceContainerHigh,
+        shape = InstrumentRadius,
+        color = scheme.surfaceContainer,
+        border = instrumentBorder(),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(16.dp)) {
+        Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     hit.started + (hit.speaker?.let { " · $it" } ?: ""),
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = scheme.primary,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
                 if (hit.isPrivate) {
@@ -129,13 +131,12 @@ private fun HitCard(hit: SearchHit, query: String, onClick: () -> Unit) {
                     Spacer(Modifier.size(4.dp))
                 }
             }
-            Spacer(Modifier.size(4.dp))
+            Spacer(Modifier.size(5.dp))
             Text(highlight(hit.text, query), style = MaterialTheme.typography.bodyMedium, maxLines = 5)
         }
     }
 }
 
-/** Подсветка слов запроса в тексте реплики. */
 @Composable
 private fun highlight(text: String, query: String) = buildAnnotatedString {
     val words = query.lowercase().split(' ').filter { it.length >= 3 }.map { it.take(5) }
@@ -153,7 +154,6 @@ private fun highlight(text: String, query: String) = buildAnnotatedString {
         }
         val (at, w) = match
         append(text.substring(i, at))
-        // До конца слова, чтобы подсветить «кирпича» по запросу «кирпич».
         var end = at + w.length
         while (end < text.length && text[end].isLetter()) end++
         withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)) {

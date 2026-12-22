@@ -14,41 +14,44 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 
-/** Своя схема УЗЛА (морская волна) — когда Material You выключен или недоступен. */
+/**
+ * Единая приборная палитра УЗЛА 1.4 (синхронно с окном ПК 1.3):
+ * тактильный графит / инженерная бумага, фосфорно-изумрудный сигнал и янтарный акцент.
+ */
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF006A6A), onPrimary = Color.White,
-    primaryContainer = Color(0xFF9CF1F0), onPrimaryContainer = Color(0xFF002020),
-    secondary = Color(0xFF4A6363), onSecondary = Color.White,
-    secondaryContainer = Color(0xFFCCE8E7), onSecondaryContainer = Color(0xFF051F1F),
-    tertiary = Color(0xFF4B607C), onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFD3E4FF), onTertiaryContainer = Color(0xFF041C35),
-    error = Color(0xFFBA1A1A), onError = Color.White,
-    errorContainer = Color(0xFFFFDAD6), onErrorContainer = Color(0xFF410002),
-    background = Color(0xFFFAFDFC), onBackground = Color(0xFF191C1C),
-    surface = Color(0xFFFAFDFC), onSurface = Color(0xFF191C1C),
-    surfaceVariant = Color(0xFFDAE5E4), onSurfaceVariant = Color(0xFF3F4948),
-    outline = Color(0xFF6F7979), outlineVariant = Color(0xFFBEC9C8),
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFF4F7F6),
-    surfaceContainer = Color(0xFFEEF1F0), surfaceContainerHigh = Color(0xFFE8EBEA),
-    surfaceContainerHighest = Color(0xFFE3E6E5),
+    primary = Color(0xFF0D7A5F), onPrimary = Color.White,
+    primaryContainer = Color(0xFFD6F3EA), onPrimaryContainer = Color(0xFF052E23),
+    secondary = Color(0xFF3E5950), onSecondary = Color.White,
+    secondaryContainer = Color(0xFFDCEAE4), onSecondaryContainer = Color(0xFF0F261F),
+    tertiary = Color(0xFFB45309), onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFFEF3C7), onTertiaryContainer = Color(0xFF451A03),
+    error = Color(0xFFBE123C), onError = Color.White,
+    errorContainer = Color(0xFFFFE4E6), onErrorContainer = Color(0xFF4C0519),
+    background = Color(0xFFEEF1EF), onBackground = Color(0xFF111916),
+    surface = Color(0xFFEEF1EF), onSurface = Color(0xFF111916),
+    surfaceVariant = Color(0xFFE2EAE6), onSurfaceVariant = Color(0xFF56655E),
+    outline = Color(0xFF7A8B84), outlineVariant = Color(0xFFD4DED9),
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xFFF7F9F8),
+    surfaceContainer = Color.White, surfaceContainerHigh = Color(0xFFF3F6F4),
+    surfaceContainerHighest = Color(0xFFE6ECE9),
 )
 
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFF80D5D4), onPrimary = Color(0xFF003737),
-    primaryContainer = Color(0xFF004F4F), onPrimaryContainer = Color(0xFF9CF1F0),
-    secondary = Color(0xFFB0CCCB), onSecondary = Color(0xFF1B3534),
-    secondaryContainer = Color(0xFF324B4B), onSecondaryContainer = Color(0xFFCCE8E7),
-    tertiary = Color(0xFFB3C8E8), onTertiary = Color(0xFF1C314B),
-    tertiaryContainer = Color(0xFF334863), onTertiaryContainer = Color(0xFFD3E4FF),
-    error = Color(0xFFFFB4AB), onError = Color(0xFF690005),
-    errorContainer = Color(0xFF93000A), onErrorContainer = Color(0xFFFFDAD6),
-    background = Color(0xFF0E1514), onBackground = Color(0xFFDDE4E3),
-    surface = Color(0xFF0E1514), onSurface = Color(0xFFDDE4E3),
-    surfaceVariant = Color(0xFF3F4948), onSurfaceVariant = Color(0xFFBEC9C8),
-    outline = Color(0xFF889392), outlineVariant = Color(0xFF3F4948),
-    surfaceContainerLowest = Color(0xFF090F0F), surfaceContainerLow = Color(0xFF161D1D),
-    surfaceContainer = Color(0xFF1A2121), surfaceContainerHigh = Color(0xFF252B2B),
-    surfaceContainerHighest = Color(0xFF2F3636),
+    primary = Color(0xFF2DD4A8), onPrimary = Color(0xFF05221A),
+    primaryContainer = Color(0xFF0E3B2F), onPrimaryContainer = Color(0xFFA7F3DC),
+    secondary = Color(0xFF94B8AC), onSecondary = Color(0xFF0F2921),
+    secondaryContainer = Color(0xFF1E312B), onSecondaryContainer = Color(0xFFD1E8DF),
+    tertiary = Color(0xFFF59E0B), onTertiary = Color(0xFF3B2100),
+    tertiaryContainer = Color(0xFF3D2A0B), onTertiaryContainer = Color(0xFFFDE68A),
+    error = Color(0xFFFB7185), onError = Color(0xFF4C0519),
+    errorContainer = Color(0xFF4C1120), onErrorContainer = Color(0xFFFFE4E6),
+    background = Color(0xFF0B0E0D), onBackground = Color(0xFFE7EFEC),
+    surface = Color(0xFF0B0E0D), onSurface = Color(0xFFE7EFEC),
+    surfaceVariant = Color(0xFF202A27), onSurfaceVariant = Color(0xFF8B9B94),
+    outline = Color(0xFF5A6B64), outlineVariant = Color(0xFF232D2A),
+    surfaceContainerLowest = Color(0xFF070A09), surfaceContainerLow = Color(0xFF101514),
+    surfaceContainer = Color(0xFF121716), surfaceContainerHigh = Color(0xFF171E1C),
+    surfaceContainerHighest = Color(0xFF202927),
 )
 
 @Composable
@@ -69,7 +72,6 @@ fun UzelTheme(themeMode: Int, dynamicColor: Boolean, content: @Composable () -> 
         dark -> DarkColors
         else -> LightColors
     }
-    // Material 3 Expressive: пружинная анимация у кнопок, листов и переключателей.
     MaterialExpressiveTheme(
         colorScheme = scheme,
         motionScheme = MotionScheme.expressive(),

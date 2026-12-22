@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Iterator, Sequence
@@ -19,7 +20,23 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+# 5 — звонки (1.1.0): таблица calls, источник и человек у разговора, чьё
+# обязательство и разбор человеком у задачи, номер у человека.
+SCHEMA_VERSION = 5
+
+# Подзапрос «разговоры-звонки»: дорожка кулона их не видит (ТЗ 16.11, п. 4).
+_CALL_CONVERSATIONS = "SELECT id FROM conversations WHERE source = 'call'"
+_NOT_CALL_UTTERANCE = (
+    f"(conversation_id IS NULL OR conversation_id NOT IN ({_CALL_CONVERSATIONS}))"
+)
+
+# Колонки звонка, которые разрешено менять через update_call.
+_CALL_FIELDS = frozenset(
+    {
+        "status", "error", "attempts", "conversation_id", "person_id", "audio_path",
+        "transcribed_at", "analysed_at", "duration_s",
+    }
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -36,14 +53,17 @@ CREATE TABLE IF NOT EXISTS conversations (
     summary        TEXT,
     status         TEXT    NOT NULL DEFAULT 'open',
     created_at     REAL    NOT NULL,
-    external_id    TEXT
+    external_id    TEXT,
+    source         TEXT    NOT NULL DEFAULT 'pendant',
+    person_id      INTEGER REFERENCES people(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS people (
     id         INTEGER PRIMARY KEY,
     name       TEXT    NOT NULL UNIQUE,
     voice_ref  TEXT,
-    created_at REAL    NOT NULL
+    created_at REAL    NOT NULL,
+    phone      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS utterances (
@@ -81,7 +101,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     due             TEXT,
     status          TEXT    NOT NULL DEFAULT 'open',
     exported_at     REAL,
-    created_at      REAL    NOT NULL
+    created_at      REAL    NOT NULL,
+    owner           TEXT,
+    source          TEXT    NOT NULL DEFAULT 'pendant',
+    triaged_at      REAL
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -98,6 +121,32 @@ CREATE INDEX IF NOT EXISTS idx_utterances_conv     ON utterances(conversation_id
 CREATE INDEX IF NOT EXISTS idx_utterances_audio    ON utterances(audio_path);
 CREATE INDEX IF NOT EXISTS idx_conversations_start ON conversations(started_at);
 CREATE INDEX IF NOT EXISTS idx_conversations_state ON conversations(status);
+
+-- Схема 5 (1.1.0): записи звонков с телефона. Ключ выбирает клиент — повтор
+-- загрузки того же звонка безопасен.
+CREATE TABLE IF NOT EXISTS calls (
+    call_id         TEXT    PRIMARY KEY,
+    uid             TEXT    NOT NULL,
+    started_at      REAL    NOT NULL,
+    duration_s      REAL,
+    direction       TEXT    NOT NULL DEFAULT 'unknown',
+    number          TEXT,
+    name            TEXT,
+    ext             TEXT    NOT NULL,
+    audio_path      TEXT,
+    n_bytes         INTEGER NOT NULL DEFAULT 0,
+    status          TEXT    NOT NULL DEFAULT 'queued',
+    error           TEXT,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    conversation_id INTEGER REFERENCES conversations(id) ON DELETE SET NULL,
+    person_id       INTEGER REFERENCES people(id) ON DELETE SET NULL,
+    received_at     REAL    NOT NULL,
+    transcribed_at  REAL,
+    analysed_at     REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_calls_status   ON calls(status);
+CREATE INDEX IF NOT EXISTS idx_calls_analysed ON calls(analysed_at);
 """
 
 
@@ -183,6 +232,27 @@ class Storage:
             # без них повторный вебхук продублирует реплику или разговор.
             added = self._ensure_column("conversations", "external_id", "TEXT") or added
             added = self._ensure_column("utterances", "external_id", "TEXT") or added
+            # Миграция v4 → v5 (1.1.0, звонки). Умолчания — прежнее поведение:
+            # всё накопленное — с кулона, задачи кулона остаются open/pendant.
+            for table, column, declaration in (
+                ("conversations", "source", "TEXT NOT NULL DEFAULT 'pendant'"),
+                (
+                    "conversations",
+                    "person_id",
+                    "INTEGER REFERENCES people(id) ON DELETE SET NULL",
+                ),
+                ("tasks", "owner", "TEXT"),
+                ("tasks", "source", "TEXT NOT NULL DEFAULT 'pendant'"),
+                ("tasks", "triaged_at", "REAL"),
+                ("people", "phone", "TEXT"),
+            ):
+                added = self._ensure_column(table, column, declaration) or added
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_people_phone ON people(phone)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_source ON tasks(source, status)"
+            )
             # Индексы по причинам и внешним ключам строим здесь, а не в SCHEMA:
             # на базе версии 1 колонок ещё нет, и CREATE INDEX внутри SCHEMA
             # падал бы. Частичный UNIQUE не мешает репликам без внешнего id.
@@ -402,12 +472,23 @@ class Storage:
         начинается с вчерашнего вечера, а хвост дня добирается следом.
         """
         order = "started_at DESC" if newest_first else "started_at"
+        # Реплики звонков расшифровывает своя дорожка (worker._transcribe_calls):
+        # здесь их нет, иначе склейка через стыки слепила бы их с кулоном.
         rows = self._conn.execute(
             f"""SELECT * FROM utterances WHERE status IN ('pending', 'failed')
+                AND {_NOT_CALL_UTTERANCE}
                 ORDER BY {order} LIMIT ?""",
             (limit,),
         ).fetchall()
         return [UtteranceRow.from_row(row) for row in rows]
+
+    def count_pending_utterances(self) -> int:
+        """Сколько реплик ждёт расшифровки — для прогресса прогона."""
+        row = self._conn.execute(
+            f"""SELECT COUNT(*) AS n FROM utterances
+                WHERE status IN ('pending', 'failed') AND {_NOT_CALL_UTTERANCE}"""
+        ).fetchone()
+        return int(row["n"])
 
     def recent_language(self, limit: int = 200) -> str | None:
         """Самый частый язык последних ``limit`` расшифровок или ``None``.
@@ -487,16 +568,35 @@ class Storage:
     # ---------- разговоры ----------
 
     def open_conversation(
-        self, *, uid: str, started_at: float, external_id: str | None = None
+        self,
+        *,
+        uid: str,
+        started_at: float,
+        external_id: str | None = None,
+        source: str = "pendant",
+        person_id: int | None = None,
     ) -> int:
         with self._conn:
             cursor = self._conn.execute(
                 """INSERT INTO conversations
-                   (uid, started_at, ended_at, status, created_at, external_id)
-                   VALUES (?, ?, ?, 'open', ?, ?)""",
-                (uid, started_at, started_at, time.time(), external_id),
+                   (uid, started_at, ended_at, status, created_at, external_id,
+                    source, person_id)
+                   VALUES (?, ?, ?, 'open', ?, ?, ?, ?)""",
+                (uid, started_at, started_at, time.time(), external_id, source, person_id),
             )
         return int(cursor.lastrowid)
+
+    def set_conversation_span(
+        self, conversation_id: int, *, started_at: float, ended_at: float, speech_seconds: float
+    ) -> None:
+        """Границы разговора задаются явно — у звонка начало = начало звонка,
+        а не первой реплики (attach_utterances считал бы от реплик)."""
+        with self._conn:
+            self._conn.execute(
+                """UPDATE conversations SET started_at=?, ended_at=?, speech_seconds=?
+                   WHERE id=?""",
+                (started_at, ended_at, speech_seconds, conversation_id),
+            )
 
     def attach_utterances(self, conversation_id: int, ids: Sequence[int]) -> None:
         if not ids:
@@ -536,12 +636,21 @@ class Storage:
         ).fetchall()
 
     def conversations_with_status(
-        self, status: str = "open", *, limit: int = 200
+        self, status: str = "open", *, limit: int = 200, source: str | None = None
     ) -> list[sqlite3.Row]:
-        """Разговоры с заданным статусом — воркеру для тактов ночного батча."""
+        """Разговоры с заданным статусом — воркеру для тактов ночного батча.
+
+        ``source`` — только разговоры этого источника (``pendant`` / ``call``).
+        """
+        if source is None:
+            return self._conn.execute(
+                "SELECT * FROM conversations WHERE status=? ORDER BY started_at LIMIT ?",
+                (status, limit),
+            ).fetchall()
         return self._conn.execute(
-            "SELECT * FROM conversations WHERE status=? ORDER BY started_at LIMIT ?",
-            (status, limit),
+            """SELECT * FROM conversations WHERE status=? AND source=?
+               ORDER BY started_at LIMIT ?""",
+            (status, source, limit),
         ).fetchall()
 
     def conversations_between(self, start: float, end: float) -> list[sqlite3.Row]:
@@ -613,12 +722,16 @@ class Storage:
         *,
         assignee: str | None = None,
         due: str | None = None,
+        owner: str | None = None,
+        source: str = "pendant",
+        status: str = "open",
     ) -> int:
         with self._conn:
             cursor = self._conn.execute(
-                """INSERT INTO tasks(conversation_id, text, assignee, due, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (conversation_id, text, assignee, due, time.time()),
+                """INSERT INTO tasks(conversation_id, text, assignee, due, created_at,
+                                     owner, source, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (conversation_id, text, assignee, due, time.time(), owner, source, status),
             )
         return int(cursor.lastrowid)
 
@@ -700,16 +813,29 @@ class Storage:
         ).fetchone()
         return int(row["id"]) if row else None
 
-    def tasks_of(self, conversation_id: int) -> list[sqlite3.Row]:
+    def tasks_of(self, conversation_id: int, *, include_secondary: bool = False) -> list[sqlite3.Row]:
+        where = "" if include_secondary else " AND status NOT IN ('review','personal','filtered')"
         return self._conn.execute(
-            "SELECT * FROM tasks WHERE conversation_id=? ORDER BY id",
+            f"SELECT * FROM tasks WHERE conversation_id=?{where} ORDER BY id",
             (conversation_id,),
         ).fetchall()
 
     def unexported_tasks(self, limit: int = 200) -> list[sqlite3.Row]:
-        """Задачи, ещё не выгруженные в Obsidian (``exported_at IS NULL``)."""
+        """Задачи, ещё не выгруженные в Obsidian (``exported_at IS NULL``).
+
+        Хвосты звонков — только взятые и порученные (ТЗ 16.11, п. 7): ``new``
+        ждёт разбора человеком, ``dismissed`` и ``done`` в заметку не идут.
+        Задачи кулона — как до 1.1.0. ``person`` — имя собеседника звонка.
+        """
         return self._conn.execute(
-            "SELECT * FROM tasks WHERE exported_at IS NULL ORDER BY id LIMIT ?",
+            """SELECT t.*, p.name AS person
+               FROM tasks t
+               LEFT JOIN conversations c ON c.id = t.conversation_id
+               LEFT JOIN people p ON p.id = c.person_id
+               WHERE t.exported_at IS NULL
+                 AND t.status NOT IN ('review','personal','filtered')
+                 AND (t.source != 'call' OR t.status IN ('open', 'delegated'))
+               ORDER BY t.id LIMIT ?""",
             (limit,),
         ).fetchall()
 
@@ -735,10 +861,13 @@ class Storage:
         if status is not None:
             clauses.append("t.status = ?")
             params.append(status)
+        else:
+            clauses.append("t.status NOT IN ('review','personal','filtered')")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return self._conn.execute(
-            f"""SELECT t.*, c.started_at AS conversation_started_at
+            f"""SELECT t.*, c.started_at AS conversation_started_at, p.name AS person
                 FROM tasks t LEFT JOIN conversations c ON c.id = t.conversation_id
+                LEFT JOIN people p ON p.id = c.person_id
                 {where} ORDER BY t.id DESC LIMIT ?""",
             (*params, limit),
         ).fetchall()
@@ -750,6 +879,9 @@ class Storage:
         закрытой, просроченные с 07.10), и список превращается в кладбище. Без
         срока — снимается через ``ttl_days`` от начала разговора; со сроком —
         через ``overdue_days`` после срока. ``ttl_days`` ≤ 0 — выключено.
+
+        Только задачи кулона: хвост звонка взял в работу человек сам (1.1.0),
+        тихо снимать его решение нельзя.
         """
         if ttl_days <= 0:
             return []
@@ -757,7 +889,7 @@ class Storage:
         overdue = (today - timedelta(days=overdue_days)).isoformat()
         rows = self._conn.execute(
             """SELECT t.id FROM tasks t LEFT JOIN conversations c ON c.id = t.conversation_id
-               WHERE t.status = 'open'
+               WHERE t.status = 'open' AND t.source = 'pendant'
                  AND ((t.due IS NOT NULL AND t.due < ?)
                    OR (t.due IS NULL AND COALESCE(c.started_at, t.created_at) < ?))""",
             (overdue, cutoff),
@@ -790,6 +922,287 @@ class Storage:
                 (moment, *ids),
             )
 
+    # ---------- люди из звонков (1.1.0) ----------
+
+    def resolve_person(self, name: str | None, number: str | None) -> int | None:
+        """Человек звонка: по имени, а без имени — по номеру. Без того и другого — None.
+
+        Повторный звонок того же человека не плодит дубль. Человек, заведённый
+        по одному номеру, получает имя, когда оно впервые приходит с этим номером.
+        Сменил контакт имя — заводится новый человек: старое имя не затираем.
+        """
+        name = (name or "").strip() or None
+        phone = normalize_phone(number)
+        if name is None and phone is None:
+            return None
+        with self._conn:
+            if name is not None:
+                row = self._conn.execute(
+                    "SELECT id, phone FROM people WHERE name=?", (name,)
+                ).fetchone()
+                if row is not None:
+                    if phone and row["phone"] is None:
+                        self._conn.execute(
+                            "UPDATE people SET phone=? WHERE id=?", (phone, row["id"])
+                        )
+                    return int(row["id"])
+                if phone:
+                    row = self._conn.execute(
+                        "SELECT id, name FROM people WHERE phone=? ORDER BY id DESC LIMIT 1",
+                        (phone,),
+                    ).fetchone()
+                    if row is not None and normalize_phone(row["name"]) == phone:
+                        self._conn.execute(
+                            "UPDATE people SET name=? WHERE id=?", (name, row["id"])
+                        )
+                        return int(row["id"])
+                cursor = self._conn.execute(
+                    "INSERT INTO people(name, phone, created_at) VALUES (?, ?, ?)",
+                    (name, phone, time.time()),
+                )
+                return int(cursor.lastrowid)
+
+            row = self._conn.execute(
+                "SELECT id FROM people WHERE phone=? ORDER BY id DESC LIMIT 1", (phone,)
+            ).fetchone()
+            if row is not None:
+                return int(row["id"])
+            display = (number or "").strip()
+            row = self._conn.execute(
+                "SELECT id FROM people WHERE name=?", (display,)
+            ).fetchone()
+            if row is not None:
+                self._conn.execute("UPDATE people SET phone=? WHERE id=?", (phone, row["id"]))
+                return int(row["id"])
+            cursor = self._conn.execute(
+                "INSERT INTO people(name, phone, created_at) VALUES (?, ?, ?)",
+                (display, phone, time.time()),
+            )
+            return int(cursor.lastrowid)
+
+    def person_name(self, person_id: int | None) -> str | None:
+        if person_id is None:
+            return None
+        row = self._conn.execute(
+            "SELECT name FROM people WHERE id=?", (person_id,)
+        ).fetchone()
+        return row["name"] if row else None
+
+    # ---------- звонки (1.1.0) ----------
+
+    def add_call(
+        self,
+        *,
+        call_id: str,
+        uid: str,
+        started_at: float,
+        ext: str,
+        audio_path: str | None,
+        n_bytes: int,
+        duration_s: float | None = None,
+        direction: str = "unknown",
+        number: str | None = None,
+        name: str | None = None,
+        person_id: int | None = None,
+        status: str = "queued",
+    ) -> bool:
+        """Новый звонок. ``False`` — такой ``call_id`` уже есть, ничего не записано."""
+        with self._conn:
+            cursor = self._conn.execute(
+                """INSERT OR IGNORE INTO calls
+                   (call_id, uid, started_at, duration_s, direction, number, name, ext,
+                    audio_path, n_bytes, status, person_id, received_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    call_id, uid, started_at, duration_s, direction, number, name, ext,
+                    audio_path, n_bytes, status, person_id, time.time(),
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def delete_call(self, call_id: str) -> None:
+        """Откат приёма: файл записи не лёг на место — строки без файла не держим."""
+        with self._conn:
+            self._conn.execute("DELETE FROM calls WHERE call_id=?", (call_id,))
+
+    def get_call(self, call_id: str) -> sqlite3.Row | None:
+        """Звонок с именем человека (``person``)."""
+        return self._conn.execute(
+            """SELECT k.*, p.name AS person FROM calls k
+               LEFT JOIN people p ON p.id = k.person_id WHERE k.call_id=?""",
+            (call_id,),
+        ).fetchone()
+
+    def update_call(self, call_id: str, **fields) -> None:
+        unknown = set(fields) - _CALL_FIELDS
+        if unknown:
+            raise ValueError(f"у звонка нет полей {sorted(unknown)}")
+        if not fields:
+            return
+        columns = ", ".join(f"{name}=?" for name in fields)
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE calls SET {columns} WHERE call_id=?", (*fields.values(), call_id)
+            )
+
+    def fail_call(self, call_id: str, error: str) -> None:
+        """Попытка не удалась: счётчик +1, текст ошибки — последней."""
+        with self._conn:
+            self._conn.execute(
+                """UPDATE calls SET status='failed', attempts=attempts + 1, error=?
+                   WHERE call_id=?""",
+                (error[:1000], call_id),
+            )
+
+    def list_calls(self, status: str | None = None, *, limit: int = 200) -> list[sqlite3.Row]:
+        """Очередь звонков, свежие первыми."""
+        clause = "WHERE k.status=?" if status else ""
+        params = (status, limit) if status else (limit,)
+        return self._conn.execute(
+            f"""SELECT k.*, p.name AS person FROM calls k
+                LEFT JOIN people p ON p.id = k.person_id
+                {clause} ORDER BY k.started_at DESC LIMIT ?""",
+            params,
+        ).fetchall()
+
+    def calls_to_transcribe(self, *, max_attempts: int, limit: int = 500) -> list[sqlite3.Row]:
+        """Ждущие расшифровки: новые и упавшие на расшифровке, пока есть попытки."""
+        return self._conn.execute(
+            """SELECT k.*, p.name AS person FROM calls k
+               LEFT JOIN people p ON p.id = k.person_id
+               WHERE k.status='queued'
+                  OR (k.status='failed' AND k.attempts < ? AND k.transcribed_at IS NULL)
+               ORDER BY k.started_at LIMIT ?""",
+            (max_attempts, limit),
+        ).fetchall()
+
+    def calls_to_analyse(self, *, max_attempts: int, limit: int = 500) -> list[sqlite3.Row]:
+        """Ждущие разбора: расшифрованные и упавшие на разборе, пока есть попытки."""
+        return self._conn.execute(
+            """SELECT k.*, p.name AS person FROM calls k
+               LEFT JOIN people p ON p.id = k.person_id
+               WHERE k.status='transcribed'
+                  OR (k.status='failed' AND k.attempts < ? AND k.transcribed_at IS NOT NULL)
+               ORDER BY k.started_at LIMIT ?""",
+            (max_attempts, limit),
+        ).fetchall()
+
+    def purge_call_audio(self, ttl_days: int, *, now: float | None = None) -> int:
+        """Файлы записей звонков старше TTL (FR-042) — только доведённых до конца.
+
+        Ждущие и упавшие не трогаем: их ещё будут расшифровывать или смотреть.
+        """
+        if ttl_days <= 0:
+            return 0
+        cutoff = (time.time() if now is None else now) - ttl_days * 86_400
+        rows = self._conn.execute(
+            """SELECT call_id, audio_path FROM calls
+               WHERE audio_path IS NOT NULL AND started_at < ?
+                 AND status IN ('analysed', 'empty')""",
+            (cutoff,),
+        ).fetchall()
+        removed = 0
+        for row in rows:
+            try:
+                Path(row["audio_path"]).unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("не удалось удалить запись звонка %s: %s", row["call_id"], exc)
+                continue
+            self.update_call(row["call_id"], audio_path=None)
+            removed += 1
+        return removed
+
+    # ---------- хвосты и карточки (1.1.0) ----------
+
+    _TAIL_SELECT = """SELECT t.*, c.started_at AS conversation_started_at,
+                             c.summary AS summary, p.name AS person, k.call_id AS call_id
+                      FROM tasks t
+                      LEFT JOIN conversations c ON c.id = t.conversation_id
+                      LEFT JOIN people p ON p.id = c.person_id
+                      LEFT JOIN calls k ON k.conversation_id = t.conversation_id"""
+
+    def tail_rows(
+        self,
+        *,
+        statuses: Sequence[str] | None = None,
+        source: str | None = None,
+        conversation_id: int | None = None,
+    ) -> list[sqlite3.Row]:
+        """Задачи с тем, что нужно хвосту: человек, итог, звонок. Без сортировки."""
+        clauses, params = [], []
+        if statuses is not None:
+            clauses.append(f"t.status IN ({','.join('?' * len(statuses))})")
+            params.extend(statuses)
+        if source is not None:
+            clauses.append("t.source = ?")
+            params.append(source)
+        if conversation_id is not None:
+            clauses.append("t.conversation_id = ?")
+            params.append(conversation_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return self._conn.execute(
+            f"{self._TAIL_SELECT}{where} ORDER BY t.id", params
+        ).fetchall()
+
+    def get_tail(self, task_id: int) -> sqlite3.Row | None:
+        return self._conn.execute(
+            f"{self._TAIL_SELECT} WHERE t.id=?", (task_id,)
+        ).fetchone()
+
+    def get_task(self, task_id: int) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+
+    def tail_counts(self, source: str | None = None) -> dict[str, int]:
+        """Счётчики ``new`` / ``open`` / ``delegated`` (по источнику или по всем)."""
+        clause, params = ("WHERE source=?", (source,)) if source else ("", ())
+        rows = self._conn.execute(
+            f"SELECT status, COUNT(*) AS n FROM tasks {clause} GROUP BY status", params
+        ).fetchall()
+        found = {row["status"]: int(row["n"]) for row in rows}
+        return {key: found.get(key, 0) for key in ("new", "open", "delegated")}
+
+    def set_task_status(self, task_id: int, status: str, *, when: float | None = None) -> bool:
+        """Решение человека по задаче. ``False`` — такой задачи нет."""
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE tasks SET status=?, triaged_at=? WHERE id=?",
+                (status, time.time() if when is None else when, task_id),
+            )
+        return cursor.rowcount == 1
+
+    def flip_owner(self, task_id: int) -> bool:
+        """1.2.0: «Поменять сторону» — ``me ↔ them`` (пусто у кулона = ``me``).
+        Ничего, кроме владельца, не меняется. ``False`` — такой задачи нет."""
+        with self._conn:
+            cursor = self._conn.execute(
+                """UPDATE tasks SET owner = CASE WHEN COALESCE(owner, 'me') = 'me'
+                                                 THEN 'them' ELSE 'me' END
+                   WHERE id=?""",
+                (task_id,),
+            )
+        return cursor.rowcount == 1
+
+    def cards_since(self, since: float, *, limit: int = 20) -> list[sqlite3.Row]:
+        """Разобранные звонки, чей разбор завершён позже ``since``, от старых к новым."""
+        return self._conn.execute(
+            """SELECT k.*, p.name AS person, c.summary AS summary,
+                      c.started_at AS conversation_started_at,
+                      c.ended_at AS conversation_ended_at
+               FROM calls k
+               LEFT JOIN people p ON p.id = k.person_id
+               LEFT JOIN conversations c ON c.id = k.conversation_id
+               WHERE k.status='analysed' AND k.analysed_at > ?
+               ORDER BY k.analysed_at, k.call_id LIMIT ?""",
+            (since, limit),
+        ).fetchall()
+
+    def latest_card_at(self) -> float | None:
+        """Когда завершился последний разбор звонка — сигнал телефону «есть новое»."""
+        row = self._conn.execute(
+            "SELECT MAX(analysed_at) AS at FROM calls WHERE status='analysed'"
+        ).fetchone()
+        return float(row["at"]) if row and row["at"] is not None else None
+
     # ---------- поиск, TTL, бэкап ----------
 
     def search_text(
@@ -800,14 +1213,40 @@ class Storage:
         Приватные реплики по умолчанию не выдаются (P11.2, находка 5):
         поиск — канал наружу, видит его не только владелец.
         """
+        from .wordforms import fold, score, stem, tokens
+
         privacy_clause = "" if include_private else " AND is_private = 0"
+        words = tokens(query) or [query.strip()]
+        # 1.2.0: словоформы и регистр кириллицы (SQLite LIKE понимает регистр
+        # только латиницы) — сравнение по своей функции свёртки.
+        self._conn.create_function("uzel_fold", 1, lambda v: fold(v) if v else v,
+                                   deterministic=True)
+        patterns = [f"%{_escape_like(stem(word))}%" for word in words if word]
+        if not patterns:
+            return []
+        where = " OR ".join("uzel_fold(text) LIKE ? ESCAPE '\\'" for _ in patterns)
         rows = self._conn.execute(
             f"""SELECT * FROM utterances
-                WHERE text IS NOT NULL AND text LIKE ? ESCAPE '\\'{privacy_clause}
+                WHERE text IS NOT NULL AND ({where}){privacy_clause}
                 ORDER BY started_at DESC LIMIT ?""",
-            (f"%{_escape_like(query)}%", limit),
+            (*patterns, max(limit * 20, 500)),
         ).fetchall()
-        return [UtteranceRow.from_row(row) for row in rows]
+        ranked = []
+        for row in rows:
+            value = score(row["text"], query, words)
+            if value:
+                ranked.append((value, row))
+        if not ranked:
+            return []
+        # Слов несколько: если есть реплики со всеми — только они.
+        if len(words) > 1:
+            full = [(v, r) for v, r in ranked if all(
+                stem(w) in fold(r["text"]) for w in words
+            )]
+            if full:
+                ranked = full
+        ranked.sort(key=lambda item: (-item[0], -item[1]["started_at"]))
+        return [UtteranceRow.from_row(row) for _value, row in ranked[:limit]]
 
     def purge_audio(self, ttl_days: int, *, now: float | None = None) -> int:
         """Удаляет сырое аудио старше TTL (FR-042). Транскрипт остаётся.
@@ -869,6 +1308,20 @@ class Storage:
             "people": count("people"),
             "tags": count("tags"),
         }
+
+
+def normalize_phone(number: str | None) -> str | None:
+    """Номер для сравнения: только цифры; «8» в начале 11 цифр — как «7».
+
+    «+7 999 000-11-22», «+7999000-11-22» и «8 (999) 000-11-22» — один номер.
+    Без единой цифры — ``None``: это не номер, а имя.
+    """
+    digits = re.sub(r"\D", "", number or "")
+    if not digits:
+        return None
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    return digits
 
 
 def _escape_like(value: str) -> str:

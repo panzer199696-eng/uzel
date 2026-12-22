@@ -14,19 +14,25 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import ru.uzel.bridge.core.AlertSettings
 import ru.uzel.bridge.core.BridgeSnapshot
+import ru.uzel.bridge.core.CoreRoute
 import ru.uzel.bridge.core.CoreClient
 import ru.uzel.bridge.core.DiskSpool
 import ru.uzel.bridge.core.OpusFrameBuffer
+import ru.uzel.bridge.core.PendantAlarm
 import ru.uzel.bridge.core.SendResult
 import ru.uzel.bridge.core.Uploader
 import java.io.File
+import java.time.ZoneId
 
 /**
  * Служба переднего плана: держит соединение с кулоном, копит кадры Opus,
  * раз в 5 секунд сливает буфер и досылает спул, раз в 30 секунд
  * рассказывает ядру о состоянии по `/device/status`, раз в 2 секунды
- * пишет снимок состояния для экрана ([BridgeSnapshot]).
+ * пишет снимок состояния для экрана ([BridgeSnapshot]). С 1.3.0 ответ на
+ * отчёт приносит настройки тревоги и пульс ПК, а служба по ним сама решает,
+ * пора ли сказать «Нет связи с кулоном» ([PendantAlarm]).
  *
  * Уведомление обязательное для службы переднего плана, но в шторке оно не
  * нужно (решение автора 23.10.2026): канал минимальной важности, без
@@ -46,6 +52,8 @@ class RecorderService : Service() {
     /** Сетевые операции — на своём потоке, main занят уведомлениями. */
     private lateinit var netThread: HandlerThread
     private lateinit var netHandler: Handler
+    private lateinit var callsThread: HandlerThread
+    private lateinit var callsHandler: Handler
     // Looper.getMainLooper(), а НЕ mainLooper: поле службы вычисляется в
     // конструкторе, когда Context ещё не присоединён (attach() идёт позже),
     // и обращение к ContextWrapper.getMainLooper() роняет службу с NPE.
@@ -75,6 +83,16 @@ class RecorderService : Service() {
         }
     }
 
+    /** Записи звонков → ядро (1.2.0). Выключено в настройках — проход ничего не делает. */
+    private val callsTick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            // Свой поток: запись звонка грузится дольше фрагмента и не должна задерживать слив звука.
+            callsHandler.post { CallsSync.runOnce(this@RecorderService) }
+            main.postDelayed(this, CALLS_INTERVAL_MS)
+        }
+    }
+
     private val snapshotTick = object : Runnable {
         override fun run() {
             if (!running) return
@@ -94,6 +112,8 @@ class RecorderService : Service() {
         override fun onConnectionState(connected: Boolean) {
             this@RecorderService.connected = connected
             main.post { updateNotification() }
+            // Сразу, а не на ближайшем отчёте: время обрыва — точное, снятие сигнала — без задержки.
+            netHandler.post { checkPendant() }
         }
 
         override fun onCodec(codecName: String?) {
@@ -114,13 +134,18 @@ class RecorderService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
-        client = CoreClient(prefs.coreUrl, prefs.uid, token = prefs.apiToken)
+        client = CoreClient(
+            prefs.coreUrl, prefs.uid, token = prefs.apiToken,
+            route = CoreRoute.shared(prefs.coreUrl, prefs.coreUrlRemote),
+        )
         spool = DiskSpool(File(filesDir, "spool"))
         uploader = Uploader(client, spool)
         buffer = OpusFrameBuffer()
         snapshotFile = Watchdog.snapshotFile(this)
         netThread = HandlerThread("uzel-recorder-net").apply { start() }
         netHandler = Handler(netThread.looper)
+        callsThread = HandlerThread("uzel-recorder-calls").apply { start() }
+        callsHandler = Handler(callsThread.looper)
         createChannel()
     }
 
@@ -141,13 +166,21 @@ class RecorderService : Service() {
             return
         }
         running = true
+        alive = true
         startedAt = System.currentTimeMillis()
         startForegroundCompat(buildNotification())
+        alarm = PendantAlarm.onServiceStart(prefs.pendantAlarm, startedAt)
+        prefs.pendantAlarm = alarm
         ble = BleClient(this, bleListener).also { it.start() }
         main.postDelayed(flushTick, FLUSH_INTERVAL_MS)
         main.postDelayed(statusTick, STATUS_INTERVAL_MS)
+        main.postDelayed(callsTick, CALLS_FIRST_DELAY_MS)
         main.post(snapshotTick)
         Watchdog.schedule(this)
+        // Для разбора остановок на ColorOS: чем кончился прошлый процесс — в журнал.
+        ExitInfo.last(this)?.let {
+            Log.i(TAG, "прошлый процесс: ${it.kind}, reason=${it.reason}, «${it.description ?: ""}», at=${it.atMs}")
+        }
     }
 
     /** Слив буфера и досылка спула — только на сетевом потоке. */
@@ -164,15 +197,65 @@ class RecorderService : Service() {
 
     private fun reportStatusOnce() {
         val stats = ble?.packetStats()
-        val ok = client.reportStatus(
+        val reply = client.reportStatusReply(
             batteryPercent = batteryPercent,
             codec = codecName,
             connected = connected,
             packets = stats?.received?.toLong() ?: 0L,
             lost = stats?.lost?.toLong() ?: 0L,
             spooled = spool.count(),
+            // Версия применяемых настроек: по ней окно ПК видит, дошли ли они до телефона.
+            alertsVersion = prefs.alerts?.version,
         )
-        if (!ok) Log.d(TAG, "отчёт о состоянии не дошёл до ядра")
+        if (reply.delivered) {
+            prefs.lastReportOkAt = System.currentTimeMillis()
+        } else {
+            Log.d(TAG, "отчёт о состоянии не дошёл до ядра")
+        }
+        // Ядро 1.2.0+: настройки тревоги кешируются и действуют без связи с ПК.
+        reply.alerts?.let { prefs.alerts = it }
+        reply.pulse?.let { prefs.pulse = it }
+        checkPendant()
+        // Ядро 1.1.0+ отвечает сигналом «есть новое»: карточки звонков и виджет.
+        reply.tails?.let {
+            try {
+                TailsNotifier.onSignal(this, it)
+            } catch (e: Exception) {
+                Log.w(TAG, "хвосты: $e")
+            }
+        }
+    }
+
+    /** Состояние сигнала «Нет связи с кулоном»: читается и пишется на сетевом потоке (и при старте службы). */
+    @Volatile private var alarm = PendantAlarm.State()
+
+    /**
+     * Пора ли сказать «Нет связи с кулоном» или снять сказанное. Настройки — последние
+     * полученные с ПК (без них — умолчание из ТЗ), «Приват» — по последнему пульсу ПК.
+     */
+    private fun checkPendant() {
+        if (!running) return
+        val step = PendantAlarm.step(
+            prev = alarm,
+            connected = connected,
+            quiet = prefs.pulse?.isPrivate == true,
+            now = System.currentTimeMillis(),
+            settings = prefs.alerts ?: AlertSettings.DEFAULT,
+            zone = ZoneId.systemDefault(),
+        )
+        if (step.state != alarm) {
+            alarm = step.state
+            prefs.pendantAlarm = alarm
+        }
+        try {
+            when (step.action) {
+                PendantAlarm.Action.NOTIFY -> PendantNotifier.show(this)
+                PendantAlarm.Action.CLEAR -> PendantNotifier.clear(this)
+                PendantAlarm.Action.NONE -> Unit
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "уведомление о кулоне: $e")
+        }
     }
 
     private fun writeSnapshot(isRunning: Boolean = running) {
@@ -200,14 +283,22 @@ class RecorderService : Service() {
 
     private fun stopEverything() {
         running = false
+        alive = false
         Watchdog.cancel(this)
         main.removeCallbacks(flushTick)
         main.removeCallbacks(statusTick)
+        main.removeCallbacks(callsTick)
         main.removeCallbacks(snapshotTick)
         ble?.stop()
         ble = null
         connected = false
         writeSnapshot(isRunning = false)
+        // Мост выключили кнопкой — обрыва нет, сигнал о кулоне неуместен.
+        netHandler.post {
+            alarm = PendantAlarm.State()
+            prefs.pendantAlarm = alarm
+            PendantNotifier.clear(this)
+        }
         // Финальный слив — после него можно умирать.
         netHandler.post {
             buffer.drain()?.let { uploader.submit(it, System.currentTimeMillis()) }
@@ -232,9 +323,11 @@ class RecorderService : Service() {
     override fun onDestroy() {
         if (running) writeSnapshot(isRunning = false)
         running = false
+        alive = false
         main.removeCallbacksAndMessages(null)
         ble?.stop()
         netThread.quitSafely()
+        callsThread.quitSafely()
         super.onDestroy()
     }
 
@@ -314,6 +407,17 @@ class RecorderService : Service() {
         private const val FLUSH_INTERVAL_MS = 5_000L
         private const val STATUS_INTERVAL_MS = 30_000L
         private const val SNAPSHOT_INTERVAL_MS = 2_000L
+        private const val CALLS_INTERVAL_MS = 60_000L
+        private const val CALLS_FIRST_DELAY_MS = 15_000L
+
+        /**
+         * Служба работает прямо сейчас, в этом процессе. Флаг в памяти, а не файл:
+         * процесс убили (обновление приложения, ColorOS) — флаг сбрасывается сам,
+         * а снимок на диске ещё 15 секунд выглядит свежим и врёт (поймано 10.11.2026).
+         */
+        @Volatile
+        var alive = false
+            private set
 
         fun start(context: Context) {
             val intent = Intent(context, RecorderService::class.java).setAction(ACTION_START)

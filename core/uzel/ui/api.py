@@ -14,7 +14,8 @@ from __future__ import annotations
 import datetime as dt
 import logging
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 
 from .. import __version__, i18n
 from ..config import Settings
@@ -57,12 +58,215 @@ def build_router(settings: Settings) -> APIRouter:
                 ),
             },
             "quiet_windows": [window.describe() for window in gate.windows],
+            # 1.0.0: расшифровка — одна на всё приложение (окно, трей, телефон).
+            "batch": request.app.state.services.batch.state(),
+            "services": request.app.state.services.describe(),
+            # 1.1.0: «есть новые хвосты» и сторож молчания телефона.
+            "tails": _tails_signal(settings),
+            "bridge_alert": request.app.state.device.silence(
+                alert_h=settings.bridge_silence_alert_h
+            ),
+            # 1.2.0: строка пульса для шапки.
+            "pulse": _pulse_brief(request),
         }
+
+    # ---------- пульс записи и настройки тревоги (1.2.0) ----------
+
+    @router.get("/pulse")
+    async def ui_pulse(request: Request, date: str | None = Query(None)) -> dict:
+        """Строка пульса и интервалы дня (ТЗ 23.11, раздел 1). Дёшево: только память и файлы."""
+        from datetime import date as date_cls
+
+        from ..pulse import load_alerts, private_now, render_line
+
+        try:
+            day = date_cls.fromisoformat(date) if date else date_cls.today()
+        except ValueError:
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="date")) from None
+        pulse = request.app.state.pulse
+        private = private_now(request.app.state.privacy)
+        snap = pulse.snapshot(private=private)
+        alerts = load_alerts(settings.data_dir)
+        return {
+            **snap.as_dict(),
+            "line": render_line(snap),
+            "intervals": [
+                {**item, "label": t(f"pulse.interval.{item['state']}")}
+                for item in pulse.intervals(day, private=private)
+            ],
+            "alerts": alerts.as_dict(),
+            "phone_alerts": {
+                "version": pulse.alerts_seen_version,
+                "at": pulse.alerts_seen_at,
+                "current": pulse.alerts_seen_version == alerts.version,
+            },
+            "telegram_ready": bool(settings.telegram_token and settings.alert_telegram_chat_id),
+        }
+
+    @router.get("/alerts")
+    async def ui_alerts_get() -> dict:
+        from ..pulse import load_alerts
+
+        return load_alerts(settings.data_dir).as_dict()
+
+    @router.post("/alerts")
+    async def ui_alerts_set(body: dict = Body(default_factory=dict)) -> dict:
+        """Правка настроек тревоги. Telegram включается только при заданном
+        отдельном чате ``UZEL_ALERT_TELEGRAM_CHAT_ID`` (раунд 4, правка 9)."""
+        from ..pulse import save_alerts
+
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="body"))
+        if body.get("telegram") is True and not (
+            settings.telegram_token and settings.alert_telegram_chat_id
+        ):
+            raise HTTPException(status_code=409, detail=t("pulse.alerts.telegram_not_ready"))
+        try:
+            return save_alerts(settings.data_dir, body).as_dict()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    # ---------- быстрая дорожка: один звонок (1.2.0) ----------
+
+    @router.get("/calls/{call_id}")
+    def ui_call(call_id: str, request: Request) -> dict:
+        """Карточка звонка (контракт v2, п. 2). 404 — записи на ПК ещё нет."""
+        from ..quicklane import call_card
+
+        with Storage(settings.db_path) as storage:
+            card = call_card(
+                storage, settings, call_id, launcher=request.app.state.services.batch
+            )
+        if card is None:
+            raise HTTPException(status_code=404, detail=t("quick.missing"))
+        return card
+
+    @router.post("/calls/{call_id}/process")
+    def ui_call_process(call_id: str, request: Request):
+        """«Разобрать звонок сейчас» (контракт v2, п. 3): 202 / 409 с причиной / 404."""
+        from ..quicklane import start
+
+        with Storage(settings.db_path) as storage:
+            started, reason = start(
+                storage, settings, request.app.state.services.batch, call_id
+            )
+        if reason == "missing":
+            raise HTTPException(status_code=404, detail=t("quick.missing"))
+        if not started:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "started": False,
+                    "reason": reason,
+                    "message": t(f"quick.refused.{reason or 'spawn_failed'}"),
+                },
+            )
+        return JSONResponse(status_code=202, content={"started": True})
+
+    # ---------- хвосты и карточки звонков (1.1.0) ----------
+
+    @router.get("/tails")
+    def ui_tails(
+        status: str = Query("active"),
+        source: str = Query("call"),
+        limit: str = Query("200"),
+    ) -> dict:
+        """Список хвостов (контракт, п. 3). Обычная функция: база — в пуле потоков."""
+        from ..tails import SOURCE_FILTERS, STATUS_FILTERS, list_tails
+
+        if status not in STATUS_FILTERS:
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="status"))
+        if source not in SOURCE_FILTERS:
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="source"))
+        count = _bounded_int(limit, low=1, high=1000)
+        if count is None:
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="limit"))
+        with Storage(settings.db_path) as storage:
+            return list_tails(storage, status=status, source=source, limit=count)
+
+    @router.post("/tails/{task_id}/action")
+    def ui_tail_action(task_id: int, body: dict = Body(default_factory=dict)) -> dict:
+        """«Беру», «не задача», «поручить», «сделано», «вернуть» (контракт, п. 4)."""
+        from ..tails import ACTIONS_ALL, apply_action
+
+        action = body.get("action") if isinstance(body, dict) else None
+        if not isinstance(action, str) or action not in ACTIONS_ALL:
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="action"))
+        with Storage(settings.db_path) as storage:
+            item = apply_action(storage, task_id, action)
+        if item is None:
+            raise HTTPException(status_code=404, detail=t("api.err.no_tail", id=task_id))
+        return {"item": item}
+
+    @router.get("/cards")
+    def ui_cards(since: str = Query("0"), limit: str = Query("20")) -> dict:
+        """Карточки звонков, разобранных позже ``since`` (контракт, п. 5)."""
+        from ..tails import cards
+
+        try:
+            moment = float(since)
+        except ValueError:
+            moment = float("nan")
+        if moment != moment or moment < 0:  # NaN или отрицательное
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="since"))
+        count = _bounded_int(limit, low=1, high=200)
+        if count is None:
+            raise HTTPException(status_code=400, detail=t("api.err.bad_param", name="limit"))
+        with Storage(settings.db_path) as storage:
+            return cards(storage, since=moment, limit=count)
+
+    # ---------- расшифровать сейчас ----------
+
+    @router.post("/batch/start")
+    async def ui_batch_start(request: Request) -> dict:
+        """Кнопка «Расшифровать сейчас». Отказ — не ошибка HTTP, а ответ с
+        причиной кодом: уже идёт / приостановлено / не запустилось."""
+        launcher = request.app.state.services.batch
+        started, reason = launcher.start("manual")
+        return {"started": started, "reason": reason, "batch": launcher.state()}
+
+    @router.post("/batch/stop")
+    async def ui_batch_stop(request: Request) -> dict:
+        """Останавливает расшифровку, запущенную кнопкой. Расшифрованное до
+        этой секунды остаётся, остальное подберёт следующий прогон."""
+        launcher = request.app.state.services.batch
+        stopped = launcher.stop()
+        return {"stopped": stopped, "batch": launcher.state()}
+
+    # ---------- проверка системы ----------
+
+    @router.get("/doctor")
+    def ui_doctor() -> dict:
+        # Обычная функция, не async: проверки ходят в Ollama и на диск —
+        # FastAPI уведёт их в пул потоков, цикл событий не встанет.
+        from ..doctor import run_checks, worst
+
+        checks = run_checks(settings)
+        verdict = worst(checks)
+        return {
+            "verdict": verdict,
+            "verdict_text": t(f"doctor.verdict.{verdict}"),
+            "checks": [check.as_dict() for check in checks],
+        }
+
+    @router.post("/open")
+    async def ui_open(request: Request, what: str = Query(...)) -> dict:
+        """Открыть папку или файл на ЭТОМ компьютере. Только для окна на
+        самом ПК: телефону открывать проводник на чужом экране незачем."""
+        from ..security import is_loopback_host
+
+        client = request.client.host if request.client else ""
+        if not (is_loopback_host(client) or client == "testclient"):
+            raise HTTPException(status_code=403, detail=t("api.err.open_remote"))
+        target = _open_targets(settings).get(what)
+        if target is None:
+            raise HTTPException(status_code=400, detail=t("api.err.open_unknown", what=what))
+        return {"opened": _open_path(target), "path": str(target)}
 
     # ---------- лента дня ----------
 
     @router.get("/day")
-    async def ui_day(date: str | None = Query(None)) -> dict:
+    async def ui_day(request: Request, date: str | None = Query(None)) -> dict:
         day = _parse_day(date)
         start, end = _day_bounds(day)
         empty = {
@@ -70,6 +274,7 @@ def build_router(settings: Settings) -> APIRouter:
             "conversations": [],
             "facts": [],
             "tasks": [],
+            "calls_pending": [],
             "totals": {
                 "conversations": 0,
                 "facts": 0,
@@ -110,6 +315,12 @@ def build_router(settings: Settings) -> APIRouter:
                         tasks_by_conv.get(row["conversation_id"], 0) + 1
                     )
 
+                # 1.2.0, оговорка 2 подписи: звонок виден в «Дне» сразу после
+                # загрузки — ещё без итога, с кнопкой «Разобрать звонок сейчас».
+                calls_pending = _pending_calls(
+                    storage, settings, start, end, launcher=request.app.state.services.batch
+                )
+
                 speech_seconds = 0.0
                 conversations = []
                 for row in rows:
@@ -131,6 +342,7 @@ def build_router(settings: Settings) -> APIRouter:
             "conversations": conversations,
             "facts": facts,
             "tasks": tasks,
+            "calls_pending": calls_pending,
             "totals": {
                 "conversations": len(rows),
                 "facts": len(facts),
@@ -138,6 +350,17 @@ def build_router(settings: Settings) -> APIRouter:
                 "speech": _fmt_duration(speech_seconds),
             },
         }
+
+    # ---------- утренняя сводка (1.2.0) ----------
+
+    @router.get("/brief")
+    def ui_brief(request: Request, date: str | None = Query(None)) -> dict:
+        """Сводка на ``date`` (по умолчанию сегодня): итог вчерашних записей и дела."""
+        from ..brief import compose
+
+        day = _parse_day(date)
+        with Storage(settings.db_path) as storage:
+            return compose(storage, settings, today=day, pulse=request.app.state.pulse)
 
     # ---------- разговор целиком ----------
 
@@ -318,6 +541,24 @@ def build_router(settings: Settings) -> APIRouter:
     return router
 
 
+def _open_targets(settings: Settings) -> dict:
+    from ..config import USER_ENV_FILE
+
+    return {
+        "data": settings.data_dir,
+        "logs": settings.data_dir / "logs",
+        "settings": USER_ENV_FILE,
+        "notes": settings.vault_days_dir,
+        "reports": settings.report_dir,
+    }
+
+
+def _open_path(path) -> bool:
+    from ..tray_extras import open_path
+
+    return open_path(path)
+
+
 def _language_payload(settings: Settings) -> dict:
     return {
         "current": i18n.get_language(),
@@ -390,12 +631,64 @@ def _fmt_duration(seconds: float) -> str:
     return t("unit.hours_minutes", hours=hours, minutes=f"{rest:02d}")
 
 
+def _bounded_int(value: str, *, low: int, high: int) -> int | None:
+    """Целое в ``[low, high]`` из строки запроса или ``None``."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if low <= number <= high else None
+
+
+def _tails_signal(settings: Settings) -> dict:
+    from ..tails import safe_signal
+
+    return safe_signal(settings.db_path)
+
+
 def _count_chunks(directory) -> int:
     """Фрагменты в каталоге очереди — считаем файлы метаданных."""
     try:
         return sum(1 for _ in directory.glob("*.json"))
     except OSError:
         return 0
+
+
+def _pending_calls(storage, settings, start: float, end: float, *, launcher=None) -> list[dict]:
+    """Звонки суток без готового итога: в очереди, расшифрованные, упавшие.
+    Каждый — та же карточка, что ``/ui/api/calls/{id}`` (с ``can_process`` и
+    причиной): кнопка гаснет, пока видеокарта занята или идёт другой разбор."""
+    from ..quicklane import call_card
+
+    rows = storage._conn.execute(  # noqa: SLF001
+        """SELECT k.call_id, p.name AS person FROM calls k
+           LEFT JOIN people p ON p.id = k.person_id
+           WHERE k.started_at >= ? AND k.started_at < ?
+             AND k.status IN ('queued', 'transcribed', 'failed')
+           ORDER BY k.started_at""",
+        (start, end),
+    ).fetchall()
+    out = []
+    for row in rows:
+        card = call_card(storage, settings, row["call_id"], launcher=launcher)
+        if card is None:
+            continue
+        card["person"] = row["person"] or card["person"] or card["number"]
+        card["time"] = _fmt_hm(card["started_at"])
+        out.append(card)
+    return out
+
+
+def _pulse_brief(request: Request) -> dict | None:
+    """Пульс для шапки: машинный код и готовая строка. Сбой — ``None``, шапка живёт."""
+    try:
+        from ..pulse import private_now, render_line
+
+        snap = request.app.state.pulse.snapshot(private=private_now(request.app.state.privacy))
+        return {"state": snap.state, "line": render_line(snap)}
+    except Exception:
+        log.debug("пульс для шапки не собран", exc_info=True)
+        return None
 
 
 def _safe_stats(settings: Settings) -> dict:
@@ -434,7 +727,20 @@ def _conversation_card(storage: Storage, row, facts: int, tasks: int) -> dict:
         "utterances": len(storage.utterances_of(row["id"])),
         "facts": facts,
         "tasks": tasks,
+        # 1.2.0: разговор звонка несёт call_id — телефон склеивает его со
+        # своей карточкой звонка, а не показывает дважды.
+        "source": row["source"] if "source" in row.keys() else "pendant",
+        "call_id": _call_id_of(storage, row),
     }
+
+
+def _call_id_of(storage: Storage, row) -> str | None:
+    if "source" not in row.keys() or row["source"] != "call":
+        return None
+    found = storage._conn.execute(  # noqa: SLF001
+        "SELECT call_id FROM calls WHERE conversation_id=?", (row["id"],)
+    ).fetchone()
+    return found["call_id"] if found else None
 
 
 def _task_dict(task) -> dict:

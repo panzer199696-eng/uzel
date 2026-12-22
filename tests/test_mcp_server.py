@@ -174,7 +174,7 @@ def test_serve_writes_russian_as_is():
 # ---------- tools/list и tools/call ----------
 
 
-def test_tools_list_has_seven_described_tools():
+def test_tools_list_has_eight_described_tools():
     response = handle_message(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, build_dispatch(None)
     )
@@ -187,6 +187,7 @@ def test_tools_list_has_seven_described_tools():
         "tasks",
         "stats",
         "privacy",
+        "brief",  # 1.2.0: утренняя сводка, только чтение
     }
     for tool in tools:
         assert tool["description"].strip()
@@ -518,7 +519,7 @@ def test_subprocess_speaks_jsonrpc_with_russian(filled_db):
         "version": SERVER_VERSION,
     }
     assert by_id[1]["result"]["protocolVersion"] == "2025-06-18"
-    assert len(by_id[2]["result"]["tools"]) == 7
+    assert len(by_id[2]["result"]["tools"]) == 8
 
     search = by_id[3]["result"]
     assert search["isError"] is False

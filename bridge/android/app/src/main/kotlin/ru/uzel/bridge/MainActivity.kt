@@ -59,11 +59,14 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** Ярлык «Метка» с иконки приложения. */
+    /** Ярлык «Метка» с иконки приложения; карточка звонка и виджет — «Хвосты». */
     private fun handleIntent(intent: Intent?) {
-        if (intent?.action == ACTION_MOMENT) {
-            vm.addMoment()
-            vm.tab = Tab.NOTES
+        when (intent?.action) {
+            ACTION_MOMENT -> {
+                vm.addMoment()
+                vm.tab = Tab.NOTES
+            }
+            ACTION_OPEN_TAILS -> vm.openTails(intent.getStringExtra(EXTRA_CALL_ID))
         }
     }
 
@@ -151,5 +154,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_MOMENT = "ru.uzel.bridge.action.MOMENT"
+        const val ACTION_OPEN_TAILS = "ru.uzel.bridge.action.OPEN_TAILS"
+        const val EXTRA_CALL_ID = "call_id"
     }
 }

@@ -83,6 +83,62 @@ data class PrivacyState(
     val until: String?,
 )
 
+/** Чем кончилась последняя расшифровка (`batch.last`). */
+data class BatchLast(
+    /** Эпоха, секунды. */
+    val finishedAt: Double?,
+    val origin: String?,
+    val ok: Boolean,
+    val stoppedBy: String?,
+    val durationS: Double?,
+    /** `transcribed`, `conversations`, `analysed`, `exported_tasks`, `failed`… — как прислало ядро. */
+    val stats: Map<String, Int>,
+    /** Готовый текст на языке интерфейса ядра. */
+    val summary: String?,
+) {
+    val finishedAtMs: Long? get() = finishedAt?.let { (it * 1000).toLong() }
+}
+
+/**
+ * Расшифровка по кнопке (`batch` в `/ui/api/status`, ядро 1.0.0+).
+ * [origin]: `manual` | `nightly` | `cli`; [stage]: `starting`, `ingest`, `recover`,
+ * `stitch`, `transcribe`, `group`, `analyse`, `export`, `purge`.
+ */
+data class BatchState(
+    val running: Boolean,
+    val origin: String?,
+    val stage: String?,
+    val done: Int?,
+    val total: Int?,
+    /** Эпоха, секунды. */
+    val startedAt: Double?,
+    val elapsedS: Double?,
+    val canStart: Boolean,
+    /** `stop_file` — владелец приостановил обработку на ПК. */
+    val blocked: String?,
+    val last: BatchLast?,
+    /** «02:00» или null, если ночного запуска нет. */
+    val nightlyAt: String?,
+) {
+    /** Доля этапа 0..1, если ядро прислало счётчик; иначе null — индикатор неопределённый. */
+    val progress: Float?
+        get() {
+            val d = done ?: return null
+            val t = total ?: return null
+            if (t <= 0) return null
+            return (d.toFloat() / t).coerceIn(0f, 1f)
+        }
+
+    /** Сколько идёт, целых минут. */
+    val elapsedMinutes: Int? get() = elapsedS?.let { (it / 60).toInt() }
+}
+
+/** Ответ `POST /ui/api/batch/start`; [reason]: `already_running`, `stop_file`, `spawn_failed`. */
+data class BatchStartResult(val started: Boolean, val reason: String?, val batch: BatchState?)
+
+/** Ответ `POST /ui/api/batch/stop`: останавливается только запущенное кнопкой. */
+data class BatchStopResult(val stopped: Boolean, val batch: BatchState?)
+
 /** Что видит ядро в шапке окна (`/ui/api/status`) — нужное телефону. */
 data class CoreStatus(
     val version: String?,
@@ -91,6 +147,10 @@ data class CoreStatus(
     val tasks: Int,
     val facts: Int,
     val privacy: PrivacyState?,
+    /** null — ядро старше 1.0.0, кнопки расшифровки нет. */
+    val batch: BatchState? = null,
+    /** null — ядро старше 1.1.0, хвостов нет. */
+    val tails: TailsSignal? = null,
 )
 
 /**
@@ -102,7 +162,8 @@ enum class FailReason { UNAUTHORIZED, NOT_FOUND, HTTP_ERROR, OFFLINE, BAD_RESPON
 /** Ответ ядра: либо значение, либо причина отказа. */
 sealed class ApiResult<out T> {
     data class Ok<T>(val value: T) : ApiResult<T>()
-    data class Fail(val reason: FailReason, val code: Int? = null) : ApiResult<Nothing>() {
+    /** [body] — тело ответа ядра: в отказе 409 там причина и текст (контракт v2, п. 3). */
+    data class Fail(val reason: FailReason, val code: Int? = null, val body: String? = null) : ApiResult<Nothing>() {
         /** Для журналов, не для экрана. */
         val message: String get() = if (code != null) "$reason ($code)" else reason.toString()
     }
@@ -121,8 +182,10 @@ class CoreApi(
     baseUrl: String,
     private val token: String? = null,
     private val timeoutMs: Int = 8_000,
+    /** Основной и запасной адрес; не задана — только [baseUrl]. */
+    route: CoreRoute? = null,
 ) {
-    private val base: String = baseUrl.trimEnd('/')
+    private val route: CoreRoute = route ?: CoreRoute(baseUrl)
 
     fun status(): ApiResult<CoreStatus> = get("/ui/api/status").map(::parseStatus)
 
@@ -146,11 +209,58 @@ class CoreApi(
 
     fun unmute(): ApiResult<PrivacyState> = post("/privacy/unmute").map(::parsePrivacy)
 
-    private fun get(path: String): ApiResult<String> = request("GET", path)
+    /** «Расшифровать сейчас»: ядро запускает обработку накопленного звука. */
+    fun startBatch(): ApiResult<BatchStartResult> = post("/ui/api/batch/start").map(::parseBatchStart)
 
-    private fun post(path: String): ApiResult<String> = request("POST", path)
+    /** Остановить расшифровку, запущенную кнопкой (ночную и с ПК ядро не трогает). */
+    fun stopBatch(): ApiResult<BatchStopResult> = post("/ui/api/batch/stop").map(::parseBatchStop)
 
-    private fun request(method: String, path: String): ApiResult<String> {
+    // ---- хвосты (ядро 1.1.0+, контракт v1) ----
+
+    /** [status]: `new|open|delegated|done|dismissed|active|all`; [source]: `call|pendant|all`. */
+    fun tails(status: String = "active", source: String = "call", limit: Int = 200): ApiResult<TailsList> =
+        get("/ui/api/tails?status=" + enc(status) + "&source=" + enc(source) + "&limit=$limit").map(::parseTails)
+
+    fun tailAction(id: Long, action: TailAction): ApiResult<Tail> =
+        postJson("/ui/api/tails/$id/action", "{\"action\":" + jsonString(action.wire) + "}").map(::parseTailItem)
+
+    /** Звонки, разбор которых завершён позже [since] (секунды эпохи), от старых к новым. */
+    fun cards(since: Double, limit: Int = 20): ApiResult<CardsPage> =
+        // Не Double.toString: 1.7949E9 ядро как число не разберёт.
+        get("/ui/api/cards?since=" + java.math.BigDecimal.valueOf(since).toPlainString() + "&limit=$limit")
+            .map(::parseCards)
+
+    // ---- быстрая дорожка звонка (ядро 1.2.0+, контракт v2) ----
+
+    /** Состояние звонка на ПК; 404 (`NOT_FOUND`) — такого звонка ПК не знает. */
+    fun callState(callId: String): ApiResult<CallState> =
+        get("/ui/api/calls/" + enc(callId)).map(::parseCallState)
+
+    /**
+     * «Разобрать звонок сейчас». 202 — начат; 409 — отказ: это не сбой связи,
+     * а ответ с причиной и текстом, поэтому `Ok(started = false)`.
+     */
+    fun processCall(callId: String): ApiResult<ProcessStart> =
+        when (val r = post("/ui/api/calls/" + enc(callId) + "/process")) {
+            is ApiResult.Ok -> r.map { parseProcessStart(it, startedByDefault = true) }
+            is ApiResult.Fail -> if (r.code == 409) {
+                ApiResult.Ok(r.body.orEmpty()).map { parseProcessStart(it).also { p -> require(!p.started) } }
+            } else {
+                r
+            }
+        }
+
+    private fun get(path: String): ApiResult<String> = request("GET", path, null)
+
+    private fun post(path: String): ApiResult<String> = request("POST", path, null)
+
+    internal fun postJson(path: String, json: String): ApiResult<String> = request("POST", path, json)
+
+    private fun request(method: String, path: String, json: String?): ApiResult<String> =
+        route.attempt { base -> requestTo(base, method, path, json) } ?: ApiResult.Fail(FailReason.OFFLINE)
+
+    /** `null` — до адреса не достучались (тогда дорога пробует другой). */
+    private fun requestTo(base: String, method: String, path: String, json: String?): ApiResult<String>? {
         return try {
             val conn = URL(base + path).openConnection() as HttpURLConnection
             conn.connectTimeout = timeoutMs
@@ -158,9 +268,11 @@ class CoreApi(
             conn.requestMethod = method
             if (!token.isNullOrBlank()) conn.setRequestProperty("Authorization", "Bearer $token")
             if (method == "POST") {
+                val bytes = json?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
                 conn.doOutput = true
-                conn.setFixedLengthStreamingMode(0)
-                conn.outputStream.close()
+                if (json != null) conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.setFixedLengthStreamingMode(bytes.size)
+                conn.outputStream.use { it.write(bytes) }
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -169,11 +281,11 @@ class CoreApi(
             when {
                 code in 200..299 -> ApiResult.Ok(body)
                 code == 401 -> ApiResult.Fail(FailReason.UNAUTHORIZED, code)
-                code == 404 -> ApiResult.Fail(FailReason.NOT_FOUND, code)
-                else -> ApiResult.Fail(FailReason.HTTP_ERROR, code)
+                code == 404 -> ApiResult.Fail(FailReason.NOT_FOUND, code, body)
+                else -> ApiResult.Fail(FailReason.HTTP_ERROR, code, body)
             }
         } catch (e: Exception) {
-            ApiResult.Fail(FailReason.OFFLINE)
+            null
         }
     }
 
@@ -197,10 +309,17 @@ inline fun <T, R> ApiResult<T>.map(transform: (T) -> R): ApiResult<R> = when (th
 internal fun JSONObject.str(key: String): String? =
     if (!has(key) || isNull(key)) null else optString(key)
 
-private fun JSONObject.long(key: String): Long? =
+internal fun JSONObject.long(key: String): Long? =
     if (!has(key) || isNull(key)) null else optLong(key)
 
-private fun JSONArray?.objects(): List<JSONObject> =
+internal fun JSONObject.int(key: String): Int? =
+    if (!has(key) || isNull(key)) null else optInt(key)
+
+// optDouble у не-числа отдаёт NaN — это тоже «нет значения».
+internal fun JSONObject.dbl(key: String): Double? =
+    if (!has(key) || isNull(key)) null else optDouble(key).takeIf { !it.isNaN() }
+
+internal fun JSONArray?.objects(): List<JSONObject> =
     if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
 
 private fun JSONArray?.strings(): List<String> =
@@ -310,5 +429,61 @@ fun parseStatus(body: String): CoreStatus {
         tasks = db?.optInt("tasks") ?: 0,
         facts = db?.optInt("facts") ?: 0,
         privacy = o.optJSONObject("privacy")?.let(::parsePrivacyObject),
+        batch = o.optJSONObject("batch")?.let(::parseBatch),
+        tails = o.optJSONObject("tails")?.let(::parseTailsSignal),
+    )
+}
+
+// Разбор терпим к старому и неполному ответу: нет поля — null или разумное умолчание.
+fun parseBatch(o: JSONObject): BatchState {
+    val running = o.optBoolean("running", false)
+    val blocked = o.str("blocked")
+    return BatchState(
+        running = running,
+        origin = o.str("origin"),
+        stage = o.str("stage"),
+        done = o.int("done"),
+        total = o.int("total"),
+        startedAt = o.dbl("started_at"),
+        elapsedS = o.dbl("elapsed_s"),
+        canStart = if (o.has("can_start") && !o.isNull("can_start")) {
+            o.optBoolean("can_start")
+        } else {
+            !running && blocked == null
+        },
+        blocked = blocked,
+        last = o.optJSONObject("last")?.let(::parseBatchLast),
+        nightlyAt = o.str("nightly_at")?.takeIf { it.isNotBlank() },
+    )
+}
+
+private fun parseBatchLast(o: JSONObject): BatchLast {
+    val stats = o.optJSONObject("stats")
+    return BatchLast(
+        finishedAt = o.dbl("finished_at"),
+        origin = o.str("origin"),
+        ok = o.optBoolean("ok", true),
+        stoppedBy = o.str("stopped_by"),
+        durationS = o.dbl("duration_s"),
+        stats = stats?.keys()?.asSequence()?.mapNotNull { k -> stats.int(k)?.let { k to it } }?.toMap()
+            ?: emptyMap(),
+        summary = o.str("summary")?.takeIf { it.isNotBlank() },
+    )
+}
+
+fun parseBatchStart(body: String): BatchStartResult {
+    val o = JSONObject(body)
+    return BatchStartResult(
+        started = o.optBoolean("started", false),
+        reason = o.str("reason"),
+        batch = o.optJSONObject("batch")?.let(::parseBatch),
+    )
+}
+
+fun parseBatchStop(body: String): BatchStopResult {
+    val o = JSONObject(body)
+    return BatchStopResult(
+        stopped = o.optBoolean("stopped", false),
+        batch = o.optJSONObject("batch")?.let(::parseBatch),
     )
 }

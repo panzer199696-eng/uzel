@@ -292,7 +292,15 @@ def test_build_router_follows_configured_order(settings):
     assert router.backends[0].is_cloud is False
 
 
-def test_build_router_passes_local_settings(settings):
+@pytest.mark.parametrize("with_giga", [False, True])
+def test_build_router_passes_local_settings(settings, tmp_path, with_giga):
+    from uzel.stt.giga import HybridSTT
+    if with_giga:
+        folder = tmp_path / "giga-v4"
+        folder.mkdir()
+        (folder / "tokens.txt").touch()
+        (folder / "model.int8.onnx").touch()
+    settings = settings.model_copy(update={"local_model_dir": tmp_path, "local_giga_enabled": True})
     from uzel.stt.local_backend import LocalWhisperBackend
 
     settings = settings.model_copy(
@@ -308,6 +316,9 @@ def test_build_router_passes_local_settings(settings):
     router = build_router(settings)
     local = router.backends[0]
 
+    if with_giga:
+        assert isinstance(local, HybridSTT)
+        local = local.whisper
     assert isinstance(local, LocalWhisperBackend)
     assert local._beam_size == 7
     assert local._no_speech_threshold == 0.5

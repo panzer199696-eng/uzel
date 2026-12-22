@@ -36,6 +36,17 @@ def без_переменных_окружения(monkeypatch):
     i18n.reset()
 
 
+@pytest.fixture(autouse=True)
+def без_видеокарты(monkeypatch):
+    """1.2.0: прогон спрашивает nvidia-smi о свободной видеопамяти. Тесты не должны
+    зависеть от того, чем занята карта этого ПК (по вечерам — LLM-кластер):
+    «узнать нельзя» = проверка не мешает. Тесты сторожа подменяют опрос сами."""
+    from uzel import gpu, quicklane
+
+    monkeypatch.setattr(gpu, "free_vram_mb", lambda **_: None)
+    monkeypatch.setattr(quicklane, "_GPU_CACHE", {"at": float("-inf"), "busy": False})
+
+
 @pytest.fixture
 def settings(tmp_path) -> Settings:
     r"""Настройки с изолированным каталогом данных и своим vault.

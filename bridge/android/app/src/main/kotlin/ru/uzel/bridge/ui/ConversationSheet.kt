@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Subject
@@ -22,6 +21,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import ru.uzel.bridge.AppViewModel
@@ -47,9 +48,14 @@ fun ConversationSheet(vm: AppViewModel) {
     val state = vm.detail
     val d = state.value
     val res = LocalContext.current.resources
-    ModalBottomSheet(onDismissRequest = vm::closeConversation, sheetState = sheet) {
+    val scheme = MaterialTheme.colorScheme
+    ModalBottomSheet(
+        onDismissRequest = vm::closeConversation,
+        sheetState = sheet,
+        containerColor = scheme.surfaceContainerLow,
+    ) {
         LazyColumn(
-            contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (d == null) {
@@ -64,13 +70,14 @@ fun ConversationSheet(vm: AppViewModel) {
             item {
                 Text(
                     "${c.started}–${c.ended}",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.headlineSmall.copy(fontFamily = FontFamily.Monospace),
+                    fontWeight = FontWeight.Bold,
                 )
+                Spacer(Modifier.height(2.dp))
                 Text(
                     stringResource(R.string.conv_meta, c.duration, c.utterances, statusLabel(res, c.status)),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = scheme.onSurfaceVariant,
                 )
                 if (c.tags.isNotEmpty() || c.participants.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
@@ -82,8 +89,12 @@ fun ConversationSheet(vm: AppViewModel) {
             c.summary?.let { summary ->
                 item {
                     SectionHeader(stringResource(R.string.section_summary))
-                    Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                        Text(summary, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(16.dp))
+                    Surface(
+                        shape = InstrumentRadius,
+                        color = scheme.surfaceContainer,
+                        border = instrumentBorder(),
+                    ) {
+                        Text(summary, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(15.dp))
                     }
                 }
             }
@@ -112,22 +123,25 @@ fun ConversationSheet(vm: AppViewModel) {
                     )
                 }
                 items(d.transcript, key = { "u" + it.id }) { u ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-                        Text(
-                            u.started.take(5),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.width(48.dp).padding(top = 2.dp),
-                        )
-                        Column(Modifier.weight(1f)) {
-                            u.speaker?.let {
-                                Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Column(Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                            Text(
+                                u.started.take(5),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = scheme.onSurfaceVariant,
+                                modifier = Modifier.width(50.dp).padding(top = 2.dp),
+                            )
+                            Column(Modifier.weight(1f)) {
+                                u.speaker?.let {
+                                    Text(it, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = scheme.primary)
+                                }
+                                Text(u.text, style = MaterialTheme.typography.bodyMedium)
                             }
-                            Text(u.text, style = MaterialTheme.typography.bodyMedium)
+                            if (u.isPrivate) {
+                                Icon(Icons.Rounded.Lock, stringResource(R.string.private_mark), tint = scheme.tertiary, modifier = Modifier.size(16.dp))
+                            }
                         }
-                        if (u.isPrivate) {
-                            Icon(Icons.Rounded.Lock, stringResource(R.string.private_mark), tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(16.dp))
-                        }
+                        HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.45f))
                     }
                 }
             }

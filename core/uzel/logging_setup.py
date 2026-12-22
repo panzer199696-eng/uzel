@@ -26,4 +26,8 @@ def setup_logging(level: str = "INFO") -> None:
     root.addHandler(handler)
     root.setLevel(level.upper())
     logging.getLogger("uvicorn.access").setLevel("WARNING")
+    # Трей опрашивает ядро каждые 3 с: строка httpx на каждый запрос за месяц
+    # раздувала app.log до десятков мегабайт (1.0.0).
+    logging.getLogger("httpx").setLevel("WARNING")
+    logging.getLogger("httpcore").setLevel("WARNING")
     _CONFIGURED = True

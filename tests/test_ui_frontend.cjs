@@ -37,7 +37,7 @@ function uiCatalog(lang) {
 function makeContext(lang, store) {
   const ctx = vm.createContext({
     document: { getElementById(id) { if (!store.has(id)) store.set(id, new Element()); return store.get(id); }, createElement: tag => new Element(tag), addEventListener() {} },
-    Date, Math, Number, String, Object, Array, Set, Map, encodeURIComponent, setInterval() {},
+    Date, Math, Number, String, Object, Array, Set, Map, Promise, encodeURIComponent, setInterval() {}, setTimeout,
     fetch: async () => { throw new Error("No live requests in tests"); },
     UZEL_I18N: uiCatalog(lang),
   });
@@ -87,6 +87,56 @@ test("privacy и offline сохраняют правильные disabled", () =
   }
   run("renderStatus(null)"); assert.match(el("recording").textContent, /Программа не отвечает/);
   for (const id of ["btn-mute", "btn-pause", "btn-resume"]) assert.equal(el(id).disabled, true);
+});
+test("расшифровка: покой, ход с прогрессом и отказ запуска", async () => {
+  const idle = { running: false, can_start: true, can_stop: false, blocked: null, nightly_at: "02:00", last: { finished_at: 1794268440, ok: true, summary: "Расшифровка готова: расшифровано реплик 5." } };
+  render({ batch: idle });
+  assert.match(el("batch-state").textContent, /Готово к расшифровке/);
+  assert.match(el("batch-state").textContent, /каждую ночь в 02:00/);
+  assert.equal(el("btn-batch").disabled, false); assert.equal(el("btn-batch-stop").hidden, true); assert.equal(el("batch-progress").hidden, true);
+  assert.match(el("batch-last").textContent, /расшифровано реплик 5/);
+  render({ batch: { ...idle, running: true, can_start: false, can_stop: true, origin: "manual", stage: "transcribe", done: 3, total: 40, elapsed_s: 125 } });
+  assert.match(el("batch-state").textContent, /Расшифровываем речь: 3 из 40/); assert.match(el("batch-state").textContent, /Запущено кнопкой · идёт 2 мин/);
+  assert.equal(el("btn-batch").disabled, true); assert.equal(el("btn-batch-stop").hidden, false); assert.equal(el("batch-progress").hidden, false);
+  assert.equal(el("batch-progress").value, 3); assert.equal(el("batch-progress").max, 40);
+  // Ночную расшифровку из окна не останавливают: кнопки «Остановить» нет.
+  render({ batch: { ...idle, running: true, can_start: false, can_stop: false, origin: "nightly", stage: "analyse" } });
+  assert.equal(el("btn-batch-stop").hidden, true); assert.match(el("batch-state").textContent, /Ночной запуск/);
+  render({ batch: { ...idle, can_start: false, blocked: "stop_file" } });
+  assert.match(el("batch-state").textContent, /Обработка приостановлена/); assert.equal(el("btn-batch").disabled, true);
+  // Старое ядро без ключа batch и пропавшая связь: кнопка недоступна, а не «нажми и ничего».
+  render(); assert.equal(el("btn-batch").disabled, true);
+  run("renderStatus(null)"); assert.equal(el("btn-batch").disabled, true); assert.match(el("batch-state").textContent, /Нет связи с программой/);
+  render({ batch: idle });
+  context.fetch = async (url, options) => { assert.equal(url, "/ui/api/batch/start"); assert.equal(options.method, "POST"); return response({ started: false, reason: "already_running", batch: { ...idle, running: true, can_start: false } }); };
+  await run("batchAction('start')");
+  assert.match(el("batch-message").textContent, /уже идёт/); assert.equal(el("btn-batch").disabled, true);
+});
+test("расшифровка закончилась — лента дня перечитывается, итог показан", async () => {
+  const requests = [];
+  context.fetch = async url => { requests.push(url); return response({ conversations: [], tasks: [], totals: {} }); };
+  render({ batch: { running: true, can_start: false, origin: "manual", stage: "export" } });
+  requests.length = 0;
+  render({ batch: { running: false, can_start: true, last: { finished_at: 1794268440, ok: true, summary: "Новой речи нет — расшифровывать нечего." } } });
+  assert.match(el("batch-message").textContent, /Новой речи нет/);
+  assert.ok(requests.some(url => url.startsWith("/ui/api/day")), "лента дня не перечитана");
+  await new Promise(resolve => setTimeout(resolve, 0));
+});
+test("проверка системы: вердикт, строки и точка на вкладке", () => {
+  context.doctorFixture = { verdict: "fail", verdict_text: "Есть неполадки", checks: [{ code: "llm", status: "fail", title: "Разбор <b>", detail: "Ollama не отвечает", hint: "Запустите Ollama" }, { code: "disk", status: "ok", title: "Место", detail: "свободно 50 ГБ", hint: "" }] };
+  run("renderDoctor(doctorFixture)");
+  assert.match(el("doctor-body").textContent, /Есть неполадки/); assert.match(el("doctor-body").textContent, /Запустите Ollama/);
+  assert.doesNotMatch(el("doctor-body").innerHTML, /<b>/);
+  assert.equal(el("system-dot").hidden, false); assert.match(el("system-dot").className, /is-fail/);
+  context.doctorFixture = { verdict: "ok", verdict_text: "Всё готово", checks: [] };
+  run("renderDoctor(doctorFixture)"); assert.equal(el("system-dot").hidden, true);
+});
+test("вкладки переключают разделы", () => {
+  context.fetch = async () => response({ verdict: "ok", verdict_text: "", checks: [] });
+  run("state.doctorLoaded = true; setTab('search')");
+  assert.equal(el("view-search").hidden, false); assert.equal(el("view-day").hidden, true); assert.equal(el("view-system").hidden, true);
+  assert.equal(el("tab-search").getAttribute("aria-selected"), "true"); assert.match(el("tab-search").className, /is-active/);
+  run("setTab('нет такой')"); assert.equal(el("view-day").hidden, false);
 });
 test("escapeHtml экранирует все опасные символы", () => {
   context.escapeFixture = '<a x="v">&\'';
@@ -217,17 +267,23 @@ test("init реально запускает только локальные GET
   };
   run("init()"); await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
   assert.equal(urls.length, 3); assert.ok(urls.every(url => url.startsWith("/ui/api/")));
-  for (const id of ["btn-mute", "btn-pause", "btn-resume", "day-prev", "day-next", "day-today"]) assert.equal(typeof el(id).listeners.click, "function");
+  for (const id of ["btn-mute", "btn-pause", "btn-resume", "day-prev", "day-next", "day-today", "btn-batch", "btn-batch-stop", "doctor-run", "tab-day", "tab-search", "tab-system", "open-logs"]) assert.equal(typeof el(id).listeners.click, "function");
   assert.equal(typeof el("search-form").listeners.submit, "function");
 });
-test("HTML имеет все DOM точки, закрытую диагностику и версии локальных ресурсов", () => {
+test("HTML имеет все DOM точки, скрытые вкладки и версии локальных ресурсов", () => {
   const html = fs.readFileSync(path.join(staticDirectory, "index.html"), "utf8");
   const source = fs.readFileSync(path.join(staticDirectory, "app.js"), "utf8");
   const css = fs.readFileSync(path.join(staticDirectory, "style.css"), "utf8");
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   assert.equal(new Set(ids).size, ids.length);
   for (const match of source.matchAll(/getElementById\("([^"]+)"\)/g)) assert.ok(ids.includes(match[1]), `Missing DOM id ${match[1]}`);
-  assert.match(html, /<details class="diagnostics panel">/); assert.equal((html.match(/ui=20261027-1/g) || []).length, 2);
+  // Поиск, «Хвосты» и «Система» открываются вкладками; при загрузке виден только день.
+  assert.match(html, /<section id="view-tails"[^>]* hidden>/);
+  assert.match(html, /<section id="view-search"[^>]* hidden>/); assert.match(html, /<div id="view-system"[^>]* hidden>/);
+  assert.doesNotMatch(html.match(/<div id="view-day"[^>]*>/)[0], /hidden/);
+  for (const id of ["btn-batch", "btn-batch-stop", "batch-state", "tab-day", "tab-tails", "tab-search", "tab-system", "view-day", "view-tails", "open-logs", "doctor-run"]) assert.ok(ids.includes(id), `Missing DOM id ${id}`);
+  assert.equal((html.match(/ui=20261126-1/g) || []).length, 2);
+  assert.match(css, /prefers-color-scheme: dark/);
   assert.doesNotMatch(html + css + source, /https?:\/\//);
   assert.equal((css.match(/{/g) || []).length, (css.match(/}/g) || []).length);
   assert.match(css, /prefers-reduced-motion/); assert.match(css, /focus-visible/);
@@ -273,10 +329,60 @@ test("нет словаря — видны ключи, а не падение", 
   const store = new Map();
   const bare = vm.createContext({
     document: { getElementById(id) { if (!store.has(id)) store.set(id, new Element()); return store.get(id); }, createElement: tag => new Element(tag), addEventListener() {} },
-    Date, Math, Number, String, Object, Array, Set, Map, encodeURIComponent, setInterval() {},
+    Date, Math, Number, String, Object, Array, Set, Map, Promise, encodeURIComponent, setInterval() {}, setTimeout,
   });
   vm.runInContext(fs.readFileSync(path.join(staticDirectory, "app.js"), "utf8"), bare);
   assert.equal(vm.runInContext("t('ui.no_data')", bare), "ui.no_data");
+});
+
+test("хвосты: значок новых, группировка, смена стороны и принятие", async () => {
+  render({ tails: { new: 3, open: 2, cards_at: 100 } });
+  assert.equal(el("tails-dot").hidden, false);
+  assert.equal(el("tails-dot").textContent, "3");
+  render({ tails: { new: 0, open: 2, cards_at: 100 } });
+  assert.equal(el("tails-dot").hidden, true);
+
+  const items = [
+    { id: 10, text: "Прислать смету", owner: "me", person: "Пётр", due: "2026-11-28", status: "new", source: "call", conversation_id: 7, call_id: "c1", said_at: 1795600000, summary: "Обсудили смету" },
+    { id: 11, text: "Согласовать акт", owner: "them", person: "Иван", due: null, status: "open", source: "call", conversation_id: 8, call_id: "c2", said_at: 1795603600, summary: null },
+  ];
+  context.fetch = async url => {
+    assert.match(url, /^\/ui\/api\/tails\?status=all&source=call/);
+    return response({ items, counts: { new: 1, open: 1, delegated: 0 } });
+  };
+  run("setTab('tails')");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(el("view-tails").hidden, false);
+  assert.match(el("tails-body").textContent, /Прислать смету/);
+  assert.match(el("tails-body").textContent, /я → Пётр/);
+
+  context.fetch = async (url, options) => {
+    if (url === "/ui/api/status") return response(base);
+    assert.equal(url, "/ui/api/tails/10/action");
+    assert.equal(options.method, "POST");
+    assert.equal(JSON.parse(options.body).action, "flip");
+    return response({ item: { ...items[0], owner: "them" } });
+  };
+  await run("tailAction(10, 'flip')");
+  assert.match(el("tails-body").textContent, /Пётр → я/);
+
+  run("state.tailsSection = 'theirs'; renderTails()");
+  assert.match(el("tails-body").textContent, /Согласовать акт/);
+});
+
+test("пульс: шкала суток строится вместе со списком интервалов", () => {
+  context.pulseFixture = {
+    state: "ok",
+    line: "Кулон подключён",
+    intervals: [{ state: "pendant_off", from: 1795651200, to: 1795654800, open: false, label: "Кулон отключён" }],
+    alerts: { days: [1, 2, 3, 4, 5], from: "08:30", to: "19:00", threshold_min: 5, phone: true, telegram: false },
+    phone_alerts: { current: true, at: 1795655000 },
+    telegram_ready: false,
+  };
+  run("renderPulse(pulseFixture)");
+  assert.ok(el("pulse-body").querySelector(".pulse-timeline"), "шкала пульса не создана");
+  assert.match(el("pulse-body").textContent, /00:00/);
+  assert.match(el("pulse-body").textContent, /Кулон отключён/);
 });
 
 (async () => {

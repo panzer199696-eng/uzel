@@ -1,6 +1,7 @@
 package ru.uzel.bridge.core
 
 import com.sun.net.httpserver.HttpServer
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -90,6 +91,116 @@ class CoreApiTest {
         assertNull(s.hits[1].conversationId)
     }
 
+    // ---- расшифровка по кнопке (ядро 1.0.0, ключ `batch` в /ui/api/status) ----
+
+    private val idleBatch = """
+        {"running":false,"origin":null,"stage":null,"done":null,"total":null,
+        "started_at":null,"elapsed_s":null,"can_start":true,"blocked":null,
+        "last":{"finished_at":1794268440.5,"origin":"nightly","ok":true,"stopped_by":null,
+        "duration_s":840.2,"stats":{"transcribed":120,"conversations":5,"analysed":4,
+        "exported_tasks":3,"failed":0},
+        "summary":"Расшифровка готова: расшифровано реплик 120, собрано разговоров 5"},
+        "nightly_at":"02:00"}
+    """.trimIndent()
+
+    private fun statusWith(batch: String?) =
+        """{"version":"1.0.0","queue":{"pending":2},"db":{"conversations":5,"tasks":3,"facts":7},""" +
+            (if (batch != null) """"batch":$batch,""" else "") +
+            """"privacy":{"запись":"идёт","причина":"разрешено","код":"allowed","до":null}}"""
+
+    @Test
+    fun `расшифровка — полный ответ ядра в покое`() {
+        val st = parseStatus(statusWith(idleBatch))
+        assertEquals("1.0.0", st.version)
+        val b = st.batch!!
+        assertFalse(b.running)
+        assertNull("явный null — не строка «null»", b.origin)
+        assertNull(b.stage)
+        assertNull(b.done)
+        assertNull(b.total)
+        assertNull(b.progress)
+        assertNull(b.startedAt)
+        assertNull(b.elapsedS)
+        assertTrue(b.canStart)
+        assertNull(b.blocked)
+        assertEquals("02:00", b.nightlyAt)
+        val last = b.last!!
+        assertEquals(1794268440.5, last.finishedAt!!, 1e-6)
+        assertEquals(1794268440500L, last.finishedAtMs)
+        assertEquals("nightly", last.origin)
+        assertTrue(last.ok)
+        assertNull(last.stoppedBy)
+        assertEquals(840.2, last.durationS!!, 1e-9)
+        assertEquals(120, last.stats["transcribed"])
+        assertEquals(3, last.stats["exported_tasks"])
+        assertEquals("Расшифровка готова: расшифровано реплик 120, собрано разговоров 5", last.summary)
+    }
+
+    @Test
+    fun `расшифровка идёт — этап, прогресс, кто запустил`() {
+        val st = parseStatus(
+            statusWith(
+                """{"running":true,"origin":"manual","stage":"transcribe","done":40,"total":160,
+                "started_at":1794300000.25,"elapsed_s":190.7,"can_start":false,"blocked":null,
+                "last":null,"nightly_at":null}""",
+            ),
+        )
+        val b = st.batch!!
+        assertTrue(b.running)
+        assertEquals("manual", b.origin)
+        assertEquals("transcribe", b.stage)
+        assertEquals(40, b.done)
+        assertEquals(160, b.total)
+        assertEquals(0.25f, b.progress!!, 1e-6f)
+        assertEquals(3, b.elapsedMinutes)
+        assertFalse(b.canStart)
+        assertNull(b.last)
+        assertNull(b.nightlyAt)
+    }
+
+    @Test
+    fun `расшифровка — этап без чисел и неполный ответ`() {
+        // Этап без счётчика: прогресса нет, индикатор неопределённый.
+        val b = parseBatch(JSONObject("""{"running":true,"origin":"nightly","stage":"stitch","done":null,"total":null}"""))
+        assertNull(b.progress)
+        assertNull(b.elapsedMinutes)
+        // can_start нет — выводится из running/blocked.
+        assertFalse(b.canStart)
+        assertTrue(parseBatch(JSONObject("{}")).canStart)
+        assertFalse(parseBatch(JSONObject("""{"blocked":"stop_file"}""")).canStart)
+        // total = 0 — деления на ноль нет, прогресса тоже.
+        assertNull(parseBatch(JSONObject("""{"running":true,"done":0,"total":0}""")).progress)
+        // last без stats и без finished_at — не падает.
+        val last = parseBatch(JSONObject("""{"last":{"ok":false,"stats":null}}""")).last!!
+        assertFalse(last.ok)
+        assertTrue(last.stats.isEmpty())
+        assertNull(last.finishedAtMs)
+        assertNull(last.summary)
+    }
+
+    @Test
+    fun `старое ядро без batch — кнопки нет`() {
+        assertNull(parseStatus(statusWith(null)).batch)
+        assertNull(parseStatus(statusWith("null")).batch)
+    }
+
+    @Test
+    fun `ответ start — уже идёт`() {
+        val r = parseBatchStart(
+            """{"started":false,"reason":"already_running","batch":{"running":true,"origin":"nightly",
+            "stage":"analyse","done":1,"total":4,"can_start":false}}""",
+        )
+        assertFalse(r.started)
+        assertEquals("already_running", r.reason)
+        assertEquals("analyse", r.batch!!.stage)
+        val ok = parseBatchStart("""{"started":true,"reason":null,"batch":$idleBatch}""")
+        assertTrue(ok.started)
+        assertNull(ok.reason)
+        val stop = parseBatchStop("""{"stopped":false,"batch":null}""")
+        assertFalse(stop.stopped)
+        assertNull(stop.batch)
+    }
+
     // ---- против настоящего HTTP-сервера из JDK ----
 
     private lateinit var server: HttpServer
@@ -107,6 +218,10 @@ class CoreApiTest {
                 lastAuth != "Bearer s3cret" -> 401 to """{"detail":"нет"}"""
                 path == "/ui/api/day" -> 200 to dayJson
                 path == "/privacy/mute" -> 200 to """{"запись":"выключена","причина":"x","код":"muted","до":"2026-10-23T18:00:00"}"""
+                path == "/ui/api/batch/start" && lastMethod == "POST" ->
+                    200 to """{"started":false,"reason":"stop_file","batch":{"running":false,"can_start":false,"blocked":"stop_file"}}"""
+                path == "/ui/api/batch/stop" && lastMethod == "POST" ->
+                    200 to """{"stopped":true,"batch":{"running":false,"can_start":true}}"""
                 else -> 404 to "{}"
             }
             val bytes = body.toByteArray(Charsets.UTF_8)
@@ -143,6 +258,22 @@ class CoreApiTest {
         val r = CoreApi(url(), "s3cret").mute(10)
         assertEquals("POST", lastMethod)
         assertFalse((r as ApiResult.Ok).value.recording)
+    }
+
+    @Test
+    fun `запуск и остановка расшифровки — POST с токеном`() {
+        val api = CoreApi(url(), "s3cret")
+        val start = api.startBatch()
+        assertEquals("POST", lastMethod)
+        assertEquals("Bearer s3cret", lastAuth)
+        val s = (start as ApiResult.Ok).value
+        assertFalse(s.started)
+        assertEquals("stop_file", s.reason)
+        assertEquals("stop_file", s.batch!!.blocked)
+        val stop = (api.stopBatch() as ApiResult.Ok).value
+        assertEquals("POST", lastMethod)
+        assertTrue(stop.stopped)
+        assertTrue(stop.batch!!.canStart)
     }
 
     @Test

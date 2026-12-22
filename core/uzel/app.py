@@ -11,18 +11,22 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import __version__, i18n
 from .audio import PCM_ENCODING
 from .config import Settings, get_settings
-from .device import DeviceReport, DeviceStatus
+from .device import DeviceReport, DeviceStatus, device_state_path
 from .i18n import t
 from .logging_setup import setup_logging
 from .opus_stream import OPUS_FRAMES_ENCODING, count_frames
 from .privacy import PrivacyGate, build_gate
+from .pulse import Pulse, PulseWatch, load_alerts, private_now
 from .queue import DiskQueue
 from .security import TokenAuthMiddleware, ensure_safe_listen_host
+from .services import Services
+from .tails import safe_signal
 
 log = logging.getLogger(__name__)
 
@@ -37,9 +41,14 @@ class DeviceReportIn(BaseModel):
     packets: int = Field(default=0, ge=0)
     lost: int = Field(default=0, ge=0)
     spooled: int = Field(default=0, ge=0)
+    # 1.2.0: версия настроек тревоги, которые телефон сейчас применяет.
+    alerts_version: int | None = Field(default=None, ge=0)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, services: bool = False) -> FastAPI:
+    """``services=True`` — ядро само ведёт приём и ночную расшифровку
+    (так его поднимают приложение и ``uzel serve``). По умолчанию выключено:
+    тесты и встраивание не должны плодить фоновые процессы."""
     settings = settings or get_settings()
     setup_logging(settings.log_level)
     # Язык ответов для человека: выбор из окна сильнее UZEL_LANG (i18n.py).
@@ -56,7 +65,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.queue = queue
         app.state.settings = settings
         app.state.privacy = build_gate(settings)
-        app.state.device = DeviceStatus()
+        # 1.1.0: последний отчёт моста переживает перезапуск — сторож молчания
+        # телефона обязан помнить, что мост был.
+        app.state.device = DeviceStatus(device_state_path(settings.data_dir))
+        # 1.2.0: пульс записи — подтверждённые факты о связи и звуке.
+        app.state.pulse = Pulse(settings.data_dir)
         state = app.state.privacy.state()
         if state.muted:
             log.warning("запись сейчас выключена: %s", state.reason)
@@ -67,7 +80,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             queue.pending_count(),
             restored,
         )
-        yield
+        app.state.services = Services(settings, enabled=services)
+        app.state.services.start()
+        watch = PulseWatch(app.state.pulse, app.state.privacy, settings) if services else None
+        if watch is not None:
+            watch.start()
+        # 1.2.0: утренняя сводка в Obsidian к UZEL_BRIEF_AT — без окна и ночного прогона.
+        from .brief import BriefScheduler
+        from .services import normalize_time
+
+        brief_at = normalize_time(settings.brief_at) if services else None
+        brief = BriefScheduler(settings, brief_at, pulse=app.state.pulse) if brief_at else None
+        if brief is not None:
+            brief.start()
+        try:
+            yield
+        finally:
+            if brief is not None:
+                brief.stop()
+            if watch is not None:
+                watch.stop()
+            app.state.services.stop()
 
     app = FastAPI(title="УЗЕЛ — ядро", version=__version__, lifespan=lifespan)
 
@@ -116,8 +149,101 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/device/status")
     async def device_report(request: Request, report: DeviceReportIn) -> dict:
         status: DeviceStatus = request.app.state.device
-        status.update(DeviceReport(**report.model_dump()))
-        return status.as_dict()
+        fields = report.model_dump()
+        alerts_version = fields.pop("alerts_version", None)
+        status.update(DeviceReport(**fields))
+        pulse: Pulse = request.app.state.pulse
+        private = private_now(request.app.state.privacy)
+        pulse.on_report(
+            report.uid,
+            connected=report.connected,
+            spooled=report.spooled,
+            alerts_version=alerts_version,
+            private=private,
+        )
+        snap = pulse.snapshot(private=private)
+        # 1.1.0: телефон и так шлёт отчёт раз в 30 с — в ответе сигнал «есть
+        # новые хвосты / карточки», отдельного опроса не нужно (контракт, п. 6).
+        # 1.2.0: и настройки тревоги с пульсом ПК (контракт v2, п. 1).
+        return {
+            **status.as_dict(),
+            "tails": safe_signal(settings.db_path),
+            "alerts": load_alerts(settings.data_dir).as_dict(),
+            "pulse": {
+                "state": snap.state,
+                "last_audio_at": snap.last_audio_at,
+                "last_report_at": snap.last_report_at,
+            },
+        }
+
+    @app.post("/ingest/call")
+    async def ingest_call(request: Request):
+        """Запись звонка с телефона (контракт ядро ⇄ телефон v1, пункт 1).
+
+        Параметры разбираются вручную: на любой не по контракту — 400, а не
+        422 FastAPI. Приватность — по времени НАЧАЛА звонка.
+        """
+        from .calls import (
+            CallParamError,
+            commit_call,
+            muted_code,
+            parse_call_params,
+            part_path,
+            record_muted,
+        )
+        from .storage import Storage
+
+        try:
+            meta = parse_call_params(request.query_params)
+        except CallParamError as exc:
+            raise HTTPException(
+                status_code=400, detail=t("api.err.bad_call_param", name=exc.name)
+            ) from exc
+
+        limit = settings.calls_max_bytes
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > limit:
+            raise HTTPException(status_code=413, detail=t("api.err.call_too_big", limit=limit))
+
+        with Storage(settings.db_path) as storage:
+            existing = storage.get_call(meta.call_id)
+            if existing is not None:
+                return {"call_id": meta.call_id, "status": existing["status"]}
+            code = muted_code(request.app.state.privacy, meta.started_at)
+            if code is not None:
+                record_muted(storage, meta)
+                log.debug("звонок %s не записан: %s", meta.call_id, code)
+                # Заголовки — только latin-1: машинный код, не текст.
+                return Response(status_code=204, headers={"X-Uzel-Muted": code})
+
+        settings.calls_dir.mkdir(parents=True, exist_ok=True)
+        tmp = part_path(settings, meta.call_id)
+        received = 0
+        try:
+            with open(tmp, "wb") as fh:
+                async for piece in request.stream():
+                    received += len(piece)
+                    if received > limit:
+                        break
+                    fh.write(piece)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        if received > limit:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(status_code=413, detail=t("api.err.call_too_big", limit=limit))
+        if received == 0:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=t("api.err.empty_body"))
+
+        with Storage(settings.db_path) as storage:
+            if not commit_call(storage, settings, meta, tmp, received):
+                # Тот же звонок пришёл параллельно и успел раньше.
+                current = storage.get_call(meta.call_id)
+                return {"call_id": meta.call_id, "status": current["status"]}
+        return JSONResponse(
+            status_code=202, content={"call_id": meta.call_id, "status": "queued"}
+        )
 
     @app.post("/ingest", status_code=202)
     async def ingest(
@@ -167,6 +293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             device_time_ms=device_time_ms,
             spooled=spooled,
         )
+        request.app.state.pulse.on_audio()
         response.headers["X-Uzel-Chunk-Id"] = meta.chunk_id
         return {"chunk_id": meta.chunk_id, "n_bytes": meta.n_bytes}
 
@@ -215,6 +342,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             device_time_ms=device_time_ms,
             spooled=spooled,
         )
+        request.app.state.pulse.on_audio()
         response.headers["X-Uzel-Chunk-Id"] = meta.chunk_id
         return {
             "chunk_id": meta.chunk_id,

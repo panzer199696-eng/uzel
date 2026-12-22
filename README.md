@@ -6,8 +6,7 @@
 
 A wearable voice-recorder companion. The pendant on your chest records audio,
 your PC transcribes it, pulls facts and tasks out of conversations, puts notes
-into Obsidian and gives the memory to any agent over MCP. **Audio and its
-analysis never leave your computer.** The code does contain cloud backends,
+into Obsidian and gives the memory to any agent over MCP. **Audio is processed locally by default.** The code does contain cloud backends,
 but they are off by default and each one is explicitly marked as cloud.
 
 It is an answer to pendants like Omi: the same idea, but without a
@@ -15,14 +14,22 @@ subscription and without someone else's server, in English and Russian (any
 other language is added with a translation file). The project's principles
 are in **[MANIFESTO.en.md](MANIFESTO.en.md)** ([Русский](MANIFESTO.md)).
 
-## Status (27.10.2026)
+## Source snapshot · 2026-12-22
 
 | Part | Version | State |
 |---|---|---|
 | Pendant firmware | 0.1.2 | Our own, grown from Omi DK2 2.0.10. Clean audio without hum, encrypted link, over-the-air updates verified on the pendant from the PC and from the phone — [firmware/](firmware/README.en.md) |
 | Case | v2.4 | Computed and checked on the PC (closed meshes, fits, clip travel), exported for printing. **Not printed yet** — [hardware/case-v2/](hardware/case-v2/HANDOFF.md) |
-| Android client | 0.3.1 | Our own, in Kotlin: audio from the pendant, spool, day screen, notes, pendant firmware update — [bridge/android/](bridge/android/README.en.md) |
-| PC core | 0.9.0 | Python: ingest, VAD, transcription, analysis, storage, export, tray window, MCP. Over 900 pytest tests, no network needed |
+| Android client | 1.4.0 | Pendant audio, call recording import, home screen widget and connection status. [Build instructions](bridge/android/README.en.md) |
+| PC core | 1.3.0 plus subsequent changes | Call analysis, follow-ups and daily recording activity. [Changelog in Russian](CHANGELOG.md) |
+
+### From a call to a follow-up
+
+Review who promised what and check the supporting phrase before accepting a task. When someone says “I’ll bring the invoices on Friday” and you reply “Okay, on Friday”, the repeated date alone should not create a second task. See the [regression cases](tests/test_call_ack.py).
+
+The optional GigaAM backend for Russian falls back to Whisper. [Owner voice matching](docs/voice.md) requires a local profile. Its accuracy on your recordings is unknown.
+
+The table describes source versions. Check the actual APK version in [Releases](https://github.com/panzer199696-eng/uzel/releases) before installing.
 
 ## What it does
 
@@ -36,7 +43,7 @@ are in **[MANIFESTO.en.md](MANIFESTO.en.md)** ([Русский](MANIFESTO.md)).
 | **Storage** | SQLite + Qdrant (embedded mode) for semantic search |
 | **Export** | a day note in Obsidian, tasks into an inbox file, a daily report |
 | **Privacy** | manual mute, pause, quiet windows; muted audio is discarded **before** it is written to disk |
-| **PC window** | `/ui` + window + tray icon + autostart, English or Russian |
+| **PC window** | `/ui` + window + tray icon + autostart, English or Russian; a “Transcribe now” button with progress, a system check (`uzel doctor`), light and dark themes |
 | **MCP** | seven read-only tools: search, conversations, day, facts, tasks |
 
 The pipeline is split into two passes: a cheap permanent one (queue → VAD →
@@ -139,7 +146,7 @@ one. The transcript stays verbatim in the original language.
 |---|---|
 | interface language | the switcher in the `/ui` window header (stored in `UZEL_DATA_DIR\language.txt`) or `UZEL_LANG=en` / `ru` / `auto` in `.env`; `auto` is the system language if translated, otherwise English |
 | recognition language | `UZEL_STT_LANGUAGE=auto` (whisper detects it) or a whisper code: `en`, `ru`, … If you speak one language, set it explicitly |
-| Android client | follows the phone language; on Android 13+ also Settings → Language in the app |
+| Android client | 1.4.0 | Pendant audio, call recording import, home screen widget and connection status. [Build instructions](bridge/android/README.en.md) |
 
 In `auto` recognition mode short utterances (under 4 s) borrow the language of
 confidently detected long ones from the same batch: on 1–3 s clips whisper

@@ -11,6 +11,7 @@ DFU library for updating the pendant firmware.
 The app is in English and Russian and follows the phone language; on
 Android 13+ you can choose a language just for UZEL (Settings → "Language").
 
+Source version **1.4.0** pairs with core **1.3.0**. The APK in Releases may be older.
 Change history: [CHANGELOG.md](CHANGELOG.md) (Russian).
 
 ## Install a ready APK
@@ -90,7 +91,9 @@ other Android versions (minSdk 26), phone battery life over a full day.
 
 ## Screens and survival on ColorOS
 
-Sections: **Pendant** (live state, battery, losses, core privacy), **Day**
+Sections: **Pendant** (live state, battery, losses, core privacy and the
+"Transcription" card — a "Transcribe now" button with the stage, progress and a stop
+button; with an older core that has no `batch` in its status the card is hidden), **Day**
 (conversations, tasks, facts from `/ui/api/day`), **Notes** (your own notes
 and *moment marks* — a timestamped note that gets linked to the conversation
 recorded at that minute), **Search** across the core memory. Quick settings

@@ -1,4 +1,4 @@
-"""Мост с ПК, ручная расшифровка и заряд кулона — для трея (12.10.2026).
+"""Мост с ПК, ход расшифровки и заряд кулона — для трея (12.10.2026).
 
 Кулон владелец выключает и включает руками, поэтому «кулона нет в эфире» —
 обычное состояние, а не авария: трей красит иконку жёлтым и молчит. Сторож
@@ -6,7 +6,8 @@
 доходить до ядра), а не потому, что кулон выключен.
 
 Решения вынесены в чистые функции — их проверяют тесты без Bluetooth и GUI.
-Процессы (мост, батч) запускаются через подменяемую фабрику ``popen``.
+Мост запускается через подменяемую фабрику ``popen``. Расшифровку с 1.0.0
+запускает ядро (services.BatchLauncher): трей только просит и показывает ход.
 """
 
 from __future__ import annotations
@@ -21,8 +22,9 @@ import threading
 import time
 from pathlib import Path
 
-from . import i18n
 from .i18n import t
+from .services import NO_WINDOW, child_env, python_exe
+from .services import kill_tree as _kill_tree
 
 log = logging.getLogger(__name__)
 
@@ -39,10 +41,6 @@ BRIDGE_HANG_S = 90.0
 # После запуска даём мосту время на первый отчёт, прежде чем судить.
 BRIDGE_GRACE_S = 60.0
 BATTERY_THRESHOLDS = (20, 10)
-
-# CREATE_NO_WINDOW: под pythonw у дочернего процесса не мигает консоль.
-_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
-
 
 # ---------------------------------------------------------------- состояние
 
@@ -141,6 +139,11 @@ class ReconnectNotice:
         return None
 
 
+# 1.2.0: трей больше не сообщает «телефон молчит 3 ч» — молчание телефона
+# ловит сторож пульса (pulse.PulseWatch): рабочие часы, порог из настроек,
+# уведомление на телефоне и резерв в Telegram.
+
+
 def bridge_hung(
     status: dict, *, alive: bool, started_at: float | None, now: float
 ) -> bool:
@@ -157,80 +160,62 @@ def bridge_hung(
 
 # --------------------------------------------------------------- расшифровка
 
-# Поля итога батча (подписи — cli.batch.<поле>), которые идут в уведомление.
-_KEY_STATS = ("transcribed", "conversations", "exported_tasks", "failed")
+
+def batch_info(status: dict) -> dict:
+    return status.get("batch") or {}
 
 
-def _batch_labels() -> dict[str, str]:
-    """Подпись строки итога на любом языке каталогов → поле.
-
-    Дочерний батч печатает итог на своём языке, а трей мог успеть сменить
-    язык — узнаём подписи всех языков.
-    """
-    labels: dict[str, str] = {}
-    for lang in i18n.available_languages():
-        for stat in _KEY_STATS:
-            labels[t(f"cli.batch.{stat}", lang=lang)] = stat
-    return labels
+def batch_running(status: dict) -> bool:
+    return bool(batch_info(status).get("running"))
 
 
-def batch_summary(output: str) -> str:
-    """Короткий итог батча для уведомления из строк «ключ: число»."""
-    labels = _batch_labels()
-    found: dict[str, int] = {}
-    for line in output.splitlines():
-        match = re.match(r"\s*([^:]+):\s*(\d+)\s*$", line)
-        if match and match.group(1).strip() in labels:
-            found[labels[match.group(1).strip()]] = int(match.group(2))
-    if not found:
-        return t("tray.batch.no_summary")
-    if found.get("failed") == 0:
-        del found["failed"]
-    parts = [f"{t(f'cli.batch.{stat}')} {found[stat]}" for stat in _KEY_STATS if stat in found]
-    return t("tray.batch.done", parts=", ".join(parts))
+def batch_line(status: dict) -> str:
+    """Пункт меню: «Расшифровать сейчас» или ход идущей расшифровки."""
+    batch = batch_info(status)
+    if not batch.get("running"):
+        return t("tray.batch_start")
+    stage = batch.get("stage") or "starting"
+    text = t(f"ui.batch.stage.{stage}")
+    if text.startswith("ui.batch.stage."):  # этап, которого нет в каталоге
+        text = t("ui.batch.stage.starting")
+    done, total = batch.get("done"), batch.get("total")
+    if isinstance(done, int) and isinstance(total, int) and total > 0:
+        text += f" {done}/{total}"
+    return text
+
+
+class BatchNotice:
+    """Уведомление об итоге расшифровки — кто бы её ни запустил: кнопка в
+    окне, телефон, трей. Ночную не объявляем: будить некого и незачем."""
+
+    def __init__(self) -> None:
+        self._running: bool | None = None
+        self._origin: str | None = None
+
+    def observe(self, status: dict) -> str | None:
+        batch = batch_info(status)
+        if "running" not in batch:
+            return None
+        running = bool(batch["running"])
+        was, self._running = self._running, running
+        if running:
+            self._origin = batch.get("origin")
+            return None
+        if was and self._origin != "nightly":
+            return (batch.get("last") or {}).get("summary") or None
+        return None
 
 
 # ------------------------------------------------------------------ процессы
 
-
-def _child_env() -> dict:
-    env = dict(os.environ)
-    paths = [str(ROOT / "core"), str(ROOT / "bridge")]
-    if env.get("PYTHONPATH"):
-        paths.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = os.pathsep.join(paths)
-    env["PYTHONUTF8"] = "1"
-    return env
-
-
-def _python() -> str:
-    """Консольный python рядом с pythonw: вывод батча нужен в pipe."""
-    exe = Path(sys.executable)
-    if exe.name.lower() == "pythonw.exe":
-        console = exe.with_name("python.exe")
-        if console.exists():
-            return str(console)
-    return str(exe)
+# Общие с фоновыми службами ядра (services.py); имена оставлены для моста.
+_NO_WINDOW = NO_WINDOW
+_child_env = child_env
+_python = python_exe
 
 
 def kill_tree(proc) -> None:
-    """Гасит процесс вместе с детьми: python из .venv на Windows — лаунчер,
-    настоящий интерпретатор — его дочерний процесс, и terminate() оставил бы
-    мост висеть сиротой, держа кулон."""
-    if proc is None or proc.poll() is not None:
-        return
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-            capture_output=True,
-            creationflags=_NO_WINDOW,
-        )
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        proc.kill()
+    _kill_tree(proc)
 
 
 class BridgeProcess:
@@ -302,65 +287,6 @@ class BridgeProcess:
         self.stop()
         self.start()
         self.restarts += 1
-
-
-class BatchRun:
-    """«Расшифровать сейчас»: то же, что ночной батч (recover + batch)."""
-
-    def __init__(self, log_path: Path, *, popen=subprocess.Popen) -> None:
-        self.log_path = log_path
-        self._popen = popen
-        self._thread: threading.Thread | None = None
-
-    @property
-    def running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
-
-    def start(self, on_done) -> bool:
-        """False — батч уже идёт. ``on_done(текст)`` зовётся из фонового потока."""
-        if self.running:
-            return False
-        self._thread = threading.Thread(
-            target=self._run, args=(on_done,), name="uzel-batch", daemon=True
-        )
-        self._thread.start()
-        return True
-
-    def _run(self, on_done) -> None:
-        output: list[str] = []
-        failed = False
-        for step in ("recover", "batch"):
-            try:
-                proc = self._popen(
-                    [_python(), "-m", "uzel.cli", "worker", step],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=_child_env(),
-                    cwd=str(ROOT),
-                    creationflags=_NO_WINDOW,
-                )
-                out, _ = proc.communicate()
-                text = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
-                output.append(text or "")
-                failed = failed or proc.returncode != 0
-            except Exception as exc:
-                output.append(f"не запустилось: {exc}")
-                failed = True
-        joined = "\n".join(output)
-        try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.log_path, "a", encoding="utf-8") as fh:
-                fh.write(
-                    f"===== вручную из трея {time.strftime('%d.%m.%Y %H:%M:%S')}\n"
-                )
-                fh.write(joined.rstrip() + "\n")
-                fh.write(f"===== done exit {1 if failed else 0}\n")
-        except OSError:
-            pass
-        summary = batch_summary(joined)
-        if failed:
-            summary = t("tray.batch.failed") + summary
-        on_done(summary)
 
 
 # ------------------------------------------------------- память между запусками

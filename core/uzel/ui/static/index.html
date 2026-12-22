@@ -3,86 +3,195 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>{{t:ui.html.title}}</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/ui/static/style.css?v={ВЕРСИЯ}&ui=20261027-1">
+  <link rel="stylesheet" href="/ui/static/style.css?v={ВЕРСИЯ}&ui=20261126-1">
 </head>
 <body>
   <div class="page">
     <header class="top">
       <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 40 40" fill="none" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#e5eee7"/><path d="M12 14v10a5 5 0 0 0 10 0V14a3 3 0 0 1 6 0v12M12 20h16" stroke="#3a6550" stroke-width="2.5" stroke-linecap="round"/></svg>
-        <div><h1>{{t:ui.html.brand}}</h1><p>{{t:ui.html.tagline}}</p></div>
+        <svg class="brand-mark" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="38" height="38" rx="11" class="brand-bg"/>
+          <path d="M20 9.5C24.2 9.5 26.8 13.3 24.7 17L21.8 22.1M29.1 25.3C27 29 22.4 29.8 19.2 27.1L14.8 23.4M10.9 25.3C8.8 21.6 10.6 17.2 14.5 16L19.9 14.3" class="brand-ring" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M20 12.5L26.5 23.8H13.5L20 12.5Z" class="brand-line" stroke-width="2" stroke-linejoin="round"/>
+          <circle cx="20" cy="20" r="2.8" class="brand-core"/>
+        </svg>
+        <div class="brand-copy">
+          <div class="brand-row"><h1>{{t:ui.html.brand}}</h1><span class="brand-ver">v{ВЕРСИЯ}</span></div>
+          <p>{{t:ui.html.tagline}}</p>
+        </div>
       </div>
       <div class="top-actions">
-        <label class="lang-field"><span>{{t:ui.lang.label}}</span><select id="lang-select">{ЯЗЫКИ}</select></label>
         <span class="local-badge"><span aria-hidden="true"></span>{{t:ui.html.local_badge}}</span>
+        <label class="lang-field"><span>{{t:ui.lang.label}}</span><select id="lang-select">{ЯЗЫКИ}</select></label>
       </div>
     </header>
+
     <main>
-      <section class="status panel" aria-labelledby="status-heading">
-        <div class="eyebrow" id="status-heading">{{t:ui.html.status_heading}}</div>
-        <div id="recording" class="plate plate-unknown" role="status" aria-live="polite">{{t:ui.html.checking_state}}</div>
-        <div class="status-grid">
-          <div class="status-card"><h3>{{t:ui.html.card_pendant}}</h3><div id="device" class="card-value">{{t:ui.html.checking_connection}}</div></div>
-          <div class="status-card"><h3>{{t:ui.html.card_mode}}</h3><div id="permission" class="card-value">{{t:ui.html.checking}}</div></div>
-          <div class="status-card"><h3>{{t:ui.html.card_processing}}</h3><div id="queue" class="card-value">{{t:ui.html.checking_queue}}</div></div>
-        </div>
-        <div class="buttons">
-          <button id="btn-mute" type="button" disabled>{{t:ui.html.btn_mute}}</button>
-          <button id="btn-pause" type="button" disabled>{{t:ui.html.btn_pause}}</button>
-          <button id="btn-resume" class="button-primary" type="button" disabled>{{t:ui.html.btn_resume}}</button>
-        </div>
-        <p class="control-note">{{t:ui.html.control_note}}</p>
-        <p id="action-message" class="action-message" role="status" aria-live="polite"></p>
-      </section>
-      <div class="workspace-grid">
-        <section class="day panel" aria-labelledby="day-heading">
-          <div class="section-header"><div><div class="eyebrow">{{t:ui.html.day_eyebrow}}</div><h2 id="day-heading">{{t:ui.html.day_heading}}</h2></div></div>
-          <div class="day-toolbar">
-            <div class="date-field"><label for="day-date">{{t:ui.html.date}}</label><input type="date" id="day-date"></div>
-            <div class="day-nav">
-              <button id="day-prev" class="button-icon" type="button" aria-label="{{t:ui.html.prev_day}}" title="{{t:ui.html.prev_day}}">‹</button>
-              <button id="day-today" type="button">{{t:ui.html.today}}</button>
-              <button id="day-next" class="button-icon" type="button" aria-label="{{t:ui.html.next_day}}" title="{{t:ui.html.next_day}}">›</button>
+      <div class="hero">
+        <section class="panel hero-record" aria-labelledby="status-heading">
+          <div class="deck-top">
+            <div class="eyebrow" id="status-heading">{{t:ui.html.status_heading}}</div>
+            <div class="facts">
+              <div class="fact"><h3>{{t:ui.html.card_pendant}}</h3><div id="device" class="card-value">{{t:ui.html.checking_connection}}</div></div>
+              <div class="fact"><h3>{{t:ui.html.card_mode}}</h3><div id="permission" class="card-value">{{t:ui.html.checking}}</div></div>
             </div>
           </div>
+          <div id="recording" class="plate plate-unknown" role="status" aria-live="polite">{{t:ui.html.checking_state}}</div>
+          <p id="pulse-line" class="pulse-line" role="status" aria-live="polite"></p>
+          <div class="deck-controls">
+            <div class="buttons">
+              <button id="btn-mute" type="button" disabled>{{t:ui.html.btn_mute}}</button>
+              <button id="btn-pause" type="button" disabled>{{t:ui.html.btn_pause}}</button>
+              <button id="btn-resume" class="button-tonal" type="button" disabled>{{t:ui.html.btn_resume}}</button>
+            </div>
+            <p class="control-note">{{t:ui.html.control_note}}</p>
+          </div>
+          <p id="action-message" class="action-message" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="panel hero-batch" aria-labelledby="batch-heading">
+          <div class="deck-top">
+            <div class="eyebrow" id="batch-heading">{{t:ui.html.batch_heading}}</div>
+            <div class="fact fact-queue"><h3>{{t:ui.html.card_processing}}</h3><div id="queue" class="card-value">{{t:ui.html.checking_queue}}</div></div>
+          </div>
+          <div id="batch-state" class="batch-state" role="status" aria-live="polite">{{t:ui.html.checking}}</div>
+          <progress id="batch-progress" class="batch-progress" hidden></progress>
+          <div class="buttons batch-buttons">
+            <button id="btn-batch" class="button-primary button-large" type="button" disabled>{{t:ui.html.btn_batch}}</button>
+            <button id="btn-batch-stop" class="button-danger" type="button" hidden>{{t:ui.html.btn_batch_stop}}</button>
+          </div>
+          <p id="batch-message" class="action-message" role="status" aria-live="polite"></p>
+          <p id="batch-last" class="control-note"></p>
+        </section>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="{{t:ui.html.tabs_label}}">
+        <button id="tab-day" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="view-day">{{t:ui.html.tab_day}}</button>
+        <button id="tab-tails" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-tails">{{t:ui.html.tab_tails}}<span id="tails-dot" class="tab-count" hidden>0</span></button>
+        <button id="tab-search" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-search">{{t:ui.html.tab_search}}</button>
+        <button id="tab-system" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-system">{{t:ui.html.tab_system}}<span id="system-dot" class="tab-dot" hidden></span></button>
+      </nav>
+
+      <div id="view-day" class="workspace-grid" role="tabpanel" aria-labelledby="tab-day">
+        <section class="day panel" aria-labelledby="day-heading">
+          <div class="section-header">
+            <div><div class="eyebrow">{{t:ui.html.day_eyebrow}}</div><h2 id="day-heading">{{t:ui.html.day_heading}}</h2></div>
+            <div class="day-toolbar">
+              <div class="day-nav">
+                <button id="day-prev" class="button-icon" type="button" aria-label="{{t:ui.html.prev_day}}" title="{{t:ui.html.prev_day}}">‹</button>
+                <input type="date" id="day-date" aria-label="{{t:ui.html.date}}">
+                <button id="day-next" class="button-icon" type="button" aria-label="{{t:ui.html.next_day}}" title="{{t:ui.html.next_day}}">›</button>
+                <button id="day-today" type="button">{{t:ui.html.today}}</button>
+              </div>
+            </div>
+          </div>
+          <div id="day-brief" class="day-brief" role="status" aria-live="polite" hidden></div>
           <div id="day-summary" class="day-summary" role="status" aria-live="polite">{{t:ui.day.loading_summary}}</div>
+          <div id="day-calls" class="day-calls" aria-live="polite"></div>
           <div id="day-feed" aria-busy="true"><div class="empty-state">{{t:ui.day.loading_conversations}}</div></div>
         </section>
-        <aside class="side-column">
-          <section class="tasks panel" aria-labelledby="tasks-heading">
-            <div class="section-header"><div><div class="eyebrow">{{t:ui.html.tasks_eyebrow}}</div><h2 id="tasks-heading">{{t:ui.html.tasks_heading}}</h2></div><span id="tasks-count" class="count-badge">—</span></div>
-            <div id="day-tasks" aria-live="polite" aria-busy="true"><div class="empty-state">{{t:ui.day.loading_tasks}}</div></div>
-          </section>
-          <section class="search panel" aria-labelledby="search-heading">
-            <div class="section-header"><div><div class="eyebrow">{{t:ui.html.search_eyebrow}}</div><h2 id="search-heading">{{t:ui.html.search_heading}}</h2></div></div>
-            <form id="search-form">
-              <label for="search-q">{{t:ui.html.search_label}}</label>
-              <div class="search-controls"><input type="search" id="search-q" placeholder="{{t:ui.html.search_placeholder}}" autocomplete="off"><button type="submit">{{t:ui.html.search_button}}</button></div>
-            </form>
-            <p id="search-note" class="search-note" role="status" aria-live="polite">{{t:ui.html.search_note}}</p>
-            <div id="search-results" aria-busy="false"></div>
-          </section>
-        </aside>
+
+        <section class="tasks panel" aria-labelledby="tasks-heading">
+          <div class="section-header">
+            <div><div class="eyebrow">{{t:ui.html.tasks_eyebrow}}</div><h2 id="tasks-heading">{{t:ui.html.tasks_heading}}</h2></div>
+            <span id="tasks-count" class="count-badge">—</span>
+          </div>
+          <div id="day-tasks" aria-live="polite" aria-busy="true"><div class="empty-state">{{t:ui.day.loading_tasks}}</div></div>
+        </section>
       </div>
-      <details class="diagnostics panel">
-        <summary><span>{{t:ui.html.diag_title}}</span><span class="summary-hint">{{t:ui.html.diag_hint}}</span></summary>
-        <div class="diagnostics-content">
+
+      <section id="view-tails" class="tails panel" role="tabpanel" aria-labelledby="tab-tails" hidden>
+        <div class="section-header">
+          <div><div class="eyebrow">{{t:ui.html.tails_eyebrow}}</div><h2 id="tails-heading">{{t:ui.html.tails_heading}}</h2></div>
+          <div class="tails-toolbar">
+            <label class="inline-select">
+              <span>{{t:ui.tails.source_label}}</span>
+              <select id="tails-source">
+                <option value="call">{{t:ui.tails.source.call}}</option>
+                <option value="pendant">{{t:ui.tails.source.pendant}}</option>
+                <option value="all">{{t:ui.tails.source.all}}</option>
+              </select>
+            </label>
+            <button id="tails-refresh" type="button">{{t:ui.html.tails_refresh}}</button>
+          </div>
+        </div>
+        <div id="tails-sections" class="filter-pills" role="group" aria-labelledby="tails-heading"></div>
+        <p id="tails-message" class="action-message" role="status" aria-live="polite"></p>
+        <div id="tails-body" class="tails-body" aria-live="polite" aria-busy="false"></div>
+      </section>
+
+      <section id="view-search" class="search panel" role="tabpanel" aria-labelledby="tab-search" hidden>
+        <div class="section-header"><div><div class="eyebrow">{{t:ui.html.search_eyebrow}}</div><h2 id="search-heading">{{t:ui.html.search_heading}}</h2></div></div>
+        <form id="search-form">
+          <label for="search-q">{{t:ui.html.search_label}}</label>
+          <div class="search-controls"><input type="search" id="search-q" placeholder="{{t:ui.html.search_placeholder}}" autocomplete="off"><button class="button-primary" type="submit">{{t:ui.html.search_button}}</button></div>
+        </form>
+        <p id="search-note" class="search-note" role="status" aria-live="polite">{{t:ui.html.search_note}}</p>
+        <div id="search-results" aria-busy="false"></div>
+      </section>
+
+      <div id="view-system" class="system" role="tabpanel" aria-labelledby="tab-system" hidden>
+        <section class="panel system-block" aria-labelledby="pulse-heading">
+          <div class="section-header"><div><div class="eyebrow">{{t:ui.html.pulse_eyebrow}}</div><h2 id="pulse-heading">{{t:ui.html.pulse_heading}}</h2></div><button id="pulse-refresh" type="button">{{t:ui.html.pulse_refresh}}</button></div>
+          <div id="pulse-body" aria-live="polite"><div class="empty-state">{{t:ui.pulse.loading}}</div></div>
+          <form id="alerts-form" class="alerts-form">
+            <h3>{{t:ui.html.alerts_heading}}</h3>
+            <div id="alerts-days" class="alerts-days"></div>
+            <div class="alerts-grid">
+              <label>{{t:ui.html.alerts_from}} <input type="time" id="alerts-from"></label>
+              <label>{{t:ui.html.alerts_to}} <input type="time" id="alerts-to"></label>
+              <label>{{t:ui.html.alerts_threshold}} <input type="number" id="alerts-threshold" min="1" max="240"></label>
+              <label>{{t:ui.html.alerts_saturday}} <input type="date" id="alerts-saturday"></label>
+            </div>
+            <div class="alerts-channels">
+              <label class="check"><input type="checkbox" id="alerts-phone"> <span>{{t:ui.html.alerts_phone}}</span></label>
+              <label class="check"><input type="checkbox" id="alerts-telegram"> <span>{{t:ui.html.alerts_telegram}}</span></label>
+            </div>
+            <p id="alerts-telegram-note" class="control-note"></p>
+            <div class="buttons"><button id="alerts-save" class="button-primary" type="submit">{{t:ui.html.alerts_save}}</button></div>
+            <p id="alerts-message" class="action-message" role="status" aria-live="polite"></p>
+          </form>
+        </section>
+
+        <section class="panel system-block" aria-labelledby="doctor-heading">
+          <div class="section-header"><div><div class="eyebrow">{{t:ui.html.doctor_eyebrow}}</div><h2 id="doctor-heading">{{t:ui.html.doctor_heading}}</h2></div><button id="doctor-run" type="button">{{t:ui.html.doctor_run}}</button></div>
+          <div id="doctor-body" aria-live="polite"><div class="empty-state">{{t:ui.doctor.idle}}</div></div>
+        </section>
+
+        <section class="panel system-block" aria-labelledby="about-heading">
+          <div class="section-header"><div><div class="eyebrow">{{t:ui.html.diag_hint}}</div><h2 id="about-heading">{{t:ui.html.diag_title}}</h2></div></div>
           <div class="diagnostics-grid">
             <div><h3>{{t:ui.html.diag_app}}</h3><p id="version">{{t:ui.version.unknown}}</p></div>
             <div><h3>{{t:ui.html.diag_db}}</h3><p id="db">{{t:ui.html.checking}}</p></div>
+            <div><h3>{{t:ui.html.diag_services}}</h3><p id="services">{{t:ui.html.checking}}</p></div>
+            <div><h3>{{t:ui.html.diag_transcription}}</h3><p id="worker">{{t:ui.html.checking}}</p></div>
             <div><h3>{{t:ui.html.diag_windows}}</h3><p id="windows">{{t:ui.html.checking}}</p></div>
-            <div><h3>{{t:ui.html.diag_transcription}}</h3><p id="worker">{{t:ui.html.checking}}</p><p class="muted">{{t:ui.html.diag_transcription_note}}</p></div>
           </div>
-          <div class="quality"><h3>{{t:ui.html.quality_heading}}</h3><p class="muted">{{t:ui.html.quality_note}}</p><div id="quality-body" aria-live="polite">{{t:ui.quality.loading}}</div></div>
-        </div>
-      </details>
+          <div class="buttons">
+            <button id="open-notes" type="button">{{t:ui.html.open_notes}}</button>
+            <button id="open-settings" type="button">{{t:ui.html.open_settings}}</button>
+            <button id="open-logs" type="button">{{t:ui.html.open_logs}}</button>
+            <button id="open-data" type="button">{{t:ui.html.open_data}}</button>
+          </div>
+          <p class="control-note">{{t:ui.html.open_note}}</p>
+          <p id="system-message" class="action-message" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="panel system-block quality" aria-labelledby="quality-heading">
+          <div class="section-header"><div><div class="eyebrow">{{t:ui.html.quality_eyebrow}}</div><h2 id="quality-heading">{{t:ui.html.quality_heading}}</h2></div></div>
+          <p class="muted">{{t:ui.html.quality_note}}</p>
+          <div id="quality-body" aria-live="polite">{{t:ui.quality.loading}}</div>
+        </section>
+      </div>
     </main>
+
     <footer>{{t:ui.html.footer_brand}} <span aria-hidden="true">·</span> {{t:ui.html.footer_text}}</footer>
   </div>
   <script>window.UZEL_I18N = {СЛОВАРЬ};</script>
-  <script src="/ui/static/app.js?v={ВЕРСИЯ}&ui=20261027-1"></script>
+  <script>if(!window.UZEL_I18N.strings["ui.tails.section.personal"]) {const labels={"en": {"ui.tails.section.personal": "Everyday", "ui.tails.section.review": "Review", "ui.tails.section.filtered": "Filtered", "ui.tails.empty.secondary": "Nothing here yet", "ui.tails.empty.secondary_note": "Review suggestions and accept the ones you need."}, "ru": {"ui.tails.section.personal": "\u0411\u044b\u0442\u043e\u0432\u043e\u0435", "ui.tails.section.review": "\u0423\u0442\u043e\u0447\u043d\u0438\u0442\u044c", "ui.tails.section.filtered": "\u041e\u0442\u0441\u0435\u044f\u043d\u043e", "ui.tails.empty.secondary": "\u0417\u0434\u0435\u0441\u044c \u043f\u043e\u043a\u0430 \u043d\u0435\u0442 \u0434\u0435\u043b", "ui.tails.empty.secondary_note": "\u0417\u0434\u0435\u0441\u044c \u043c\u043e\u0436\u043d\u043e \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u043e\u0442\u043b\u043e\u0436\u0435\u043d\u043d\u044b\u0435 \u043a\u0430\u0440\u0442\u043e\u0447\u043a\u0438 \u0438 \u0432\u0437\u044f\u0442\u044c \u043d\u0443\u0436\u043d\u044b\u0435 \u0432 \u0440\u0430\u0431\u043e\u0442\u0443."}};Object.assign(window.UZEL_I18N.strings,labels[window.UZEL_I18N.lang] || labels.en);}</script>
+  <script src="/ui/static/app.js?v={ВЕРСИЯ}&ui=20261126-1&focus=1"></script>
 </body>
 </html>

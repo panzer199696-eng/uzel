@@ -67,6 +67,9 @@ class ConversationView:
     utterances: list[tuple[float, str | None, str | None]] = field(default_factory=list)
     accepted: int = 0
     rejected: int = 0
+    # 1.1.0: звонок с телефона виден в заметке с пометкой и именем собеседника.
+    source: str = "pendant"
+    person: str | None = None
 
 
 def _hhmm(timestamp: float) -> str:
@@ -140,8 +143,12 @@ def render_day(
         "",
     ]
 
+    # Ссылка на входящие нужна заметке всегда: без неё день без задач висит
+    # в графе Obsidian сиротой, и health-check vault ругается (05.11.2026).
+    inbox_link = [t("export.day.tasks", lang=lang), ""]
+
     if not conversations:
-        lines += [t("export.day.empty", lang=lang), ""]
+        lines += [t("export.day.empty", lang=lang), ""] + inbox_link
         return "\n".join(lines)
 
     lines += [
@@ -169,6 +176,12 @@ def render_day(
             ),
             "",
         ]
+        if item.source == "call":
+            # Имя — простым текстом, не [[ссылкой]]: заметки о человеке может не быть,
+            # а битая ссылка засоряет граф.
+            name = item.person or t("tails.someone", lang=lang)
+            lines += [t("export.day.call", lang=lang, name=name), ""]
+
         if item.summary:
             lines += [item.summary, ""]
 
@@ -203,6 +216,9 @@ def render_day(
             # в каком именно разговоре фильтр сработал.
             lines += [t("export.day.rejected", lang=lang, count=item.rejected), ""]
 
+    if not any(item.tasks for item in conversations):
+        lines += inbox_link
+
     return "\n".join(lines)
 
 
@@ -211,7 +227,9 @@ def _format_task(task: dict, lang: str | None = None) -> str:
     parts = [str(task.get("text") or "").strip()]
     assignee = task.get("assignee")
     due = task.get("due")
-    if assignee:
+    if task.get("source") == "call":
+        parts.append(f"({owner_line(task, lang)})")
+    elif assignee:
         parts.append(f"({assignee})")
     if due:
         parts.append(t("export.task.due", lang=lang, due=due))
@@ -228,24 +246,80 @@ def write_day_note(
     flagged: int = 0,
     lang: str | None = None,
 ) -> Path:
-    """Пишет заметку за день. Существующая перезаписывается целиком."""
+    """Пишет заметку за день.
+
+    1.2.0 (приёмка, дефект 1): своё тело УЗЕЛ держит между маркерами
+    ``uzel:day`` и при перевыгрузке заменяет только его и frontmatter; пометки
+    владельца вне маркеров и блок утренней сводки остаются. Старая заметка без
+    маркеров с frontmatter УЗЛА — сгенерированная целиком: заменяется (блок
+    сводки сохраняется); заметка без такого frontmatter — чужой текст: тело
+    дописывается после него.
+    """
     lang = lang or i18n.get_language()
     directory = Path(days_dir)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / t("export.day.file", lang=lang, date=day.isoformat())
-    path.write_text(
-        render_day(
-            day,
-            conversations,
-            accepted=accepted,
-            rejected=rejected,
-            flagged=flagged,
-            lang=lang,
-        ),
-        encoding="utf-8",
+    rendered = render_day(
+        day,
+        conversations,
+        accepted=accepted,
+        rejected=rejected,
+        flagged=flagged,
+        lang=lang,
     )
+    frontmatter, body = split_frontmatter(rendered)
+    day_block = f"{DAY_START}\n{body.strip(chr(10))}\n{DAY_END}\n"
+    try:
+        existing = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = None
+    path.write_text(_merge_day(existing, frontmatter, day_block), encoding="utf-8")
     log.info("заметка дня записана: %s", path)
     return path
+
+
+DAY_START = "<!-- uzel:day:start -->"
+DAY_END = "<!-- uzel:day:end -->"
+
+
+def split_frontmatter(text: str) -> tuple[str, str]:
+    """``(frontmatter с разделителями и переводом строки, остальное)``; нет — ``("", text)``."""
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            cut = end + len("\n---\n")
+            return text[:cut], text[cut:]
+    return "", text
+
+
+def _generated_frontmatter(frontmatter: str) -> bool:
+    """Frontmatter заметки УЗЛА прежних версий: строка «источник: УЗЕЛ» на любом
+    языке каталога (ключ локализован — «@source» в файле не встречается)."""
+    lines = {line.strip() for line in frontmatter.splitlines()}
+    for lang in i18n.available_languages():
+        marker = f"{t('export.fm.source', lang=lang)}: {t('export.fm.source_value', lang=lang)}"
+        if marker in lines:
+            return True
+    return False
+
+
+def _merge_day(existing: str | None, frontmatter: str, day_block: str) -> str:
+    from ..brief import existing_block_text
+
+    if existing is None:
+        return f"{frontmatter}\n{day_block}"
+    old_fm, old_body = split_frontmatter(existing)
+    if DAY_START in old_body and DAY_END in old_body:
+        head, rest = old_body.split(DAY_START, 1)
+        _old, tail = rest.split(DAY_END, 1)
+        return f"{frontmatter}{head}{day_block}{tail.lstrip(chr(10))}"
+    if old_fm and _generated_frontmatter(old_fm):
+        # Заметка прежних версий — целиком наша; от неё живёт только блок сводки.
+        brief = existing_block_text(old_body)
+        return f"{frontmatter}\n" + (f"{brief}\n" if brief else "") + day_block
+    # Не наш текст (блок сводки, пометки владельца) — сохраняем, тело — следом.
+    keep = old_body.strip("\n")
+    return f"{frontmatter}\n" + (f"{keep}\n\n" if keep else "") + day_block
 
 
 def render_transcript(
@@ -325,7 +399,11 @@ def render_task_line(task: dict, *, lang: str | None = None) -> str:
     parts = [str(task.get("text") or "").strip()]
     assignee = task.get("assignee")
     due = task.get("due")
-    if assignee:
+    is_call = task.get("source") == "call"
+    if is_call:
+        # Хвост звонка: кто кому должен — «я → Имя» или «Имя → я».
+        parts.append(f"({owner_line(task, lang)})")
+    elif assignee:
         parts.append(f"({assignee})")
     if due:
         parts.append(t("export.task.due", lang=lang, due=due))
@@ -334,12 +412,20 @@ def render_task_line(task: dict, *, lang: str | None = None) -> str:
     if conversation_id is not None:
         started_at = task.get("conversation_started_at")
         stamp = f"[{_hhmm(float(started_at))}] " if started_at is not None else ""
-        parts.append(t("export.task.source", lang=lang, stamp=stamp, id=conversation_id))
+        key = "export.task.call_source" if is_call else "export.task.source"
+        parts.append(t(key, lang=lang, stamp=stamp, id=conversation_id))
 
     anchor = task.get("id")
     if anchor is None:
         raise ValueError(f"у задачи нет id — якорь ^uzel-N обязателен: {task!r}")
     return f"- [ ] {' '.join(parts)} ^uzel-{int(anchor)}"
+
+
+def owner_line(task: dict, lang: str | None = None) -> str:
+    """Чьё обязательство в хвосте звонка: ``я → Имя`` (должен я) или ``Имя → я``."""
+    name = task.get("person") or t("tails.someone", lang=lang)
+    key = "tails.owner.them" if task.get("owner") == "them" else "tails.owner.me"
+    return t(key, lang=lang, name=name)
 
 
 def existing_anchors(path: Path | str) -> set[int]:

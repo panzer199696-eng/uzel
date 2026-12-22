@@ -148,7 +148,9 @@ def test_day_note_skips_missing_sections():
     )
 
     assert "**Факты**" not in note
-    assert "**Задачи**" not in note
+    # Секции задач у разговора нет — только ссылка на входящие в конце дня.
+    assert note.count("**Задачи**") == 1
+    assert note.rstrip().endswith("**Задачи** → [[Входящее — задачи]]")
     assert "Участники" not in note
     assert "Темы:" not in note
 
@@ -424,3 +426,11 @@ def test_notifier_survives_network_error(monkeypatch):
     monkeypatch.setattr(httpx, "post", fake_post)
 
     assert TelegramNotifier("SECRET", "42").send("привет") is False
+
+
+@pytest.mark.parametrize("convs", [[], "no_tasks"])
+def test_day_note_always_links_inbox(convs):
+    # 05.11.2026: день без задач остался в vault сиротой без единой ссылки.
+    items = [] if convs == [] else [conversation(tasks=[])]
+    note = render_day(DAY, items)
+    assert note.count("**Задачи** → [[Входящее — задачи]]") == 1

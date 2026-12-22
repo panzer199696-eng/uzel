@@ -48,20 +48,33 @@ object Watchdog {
         context.getSystemService(AlarmManager::class.java)?.cancel(pendingIntent(context))
     }
 
-    /** Служба жива, если недавно писала снимок состояния. */
+    /**
+     * Служба жива, если работает в этом процессе и недавно писала снимок.
+     * Одного снимка мало: сразу после гибели процесса файл ещё свежий, и сторож
+     * (обновление приложения, открытие экрана) решал «жива» и не поднимал её —
+     * мост молчал до следующего будильника, до пяти минут (10.11.2026).
+     */
     fun serviceAlive(context: Context): Boolean =
-        BridgeSnapshot.readFrom(snapshotFile(context)).isFresh(System.currentTimeMillis())
+        RecorderService.alive &&
+            BridgeSnapshot.readFrom(snapshotFile(context)).isFresh(System.currentTimeMillis())
 
     fun snapshotFile(context: Context) = File(context.filesDir, "bridge-state.json")
 
     /** Поднять службу, если должна работать и не работает. */
-    fun ensureRunning(context: Context, reason: String) {
-        if (!Prefs(context).autoStart) return
+    fun ensureRunning(context: Context, reason: String, fromBackground: Boolean = false) {
+        val prefs = Prefs(context)
+        if (!prefs.autoStart) return
         schedule(context)
         if (serviceAlive(context)) return
         Log.i(TAG, "служба не отвечает — поднимаю ($reason)")
         try {
             RecorderService.start(context)
+            if (fromBackground) {
+                // Нас разбудила система (обновление, загрузка, будильник) и дала
+                // поднять службу — значит, автозапуск на этом телефоне работает.
+                prefs.selfRaisedAt = System.currentTimeMillis()
+                prefs.wakeBlocked = false
+            }
         } catch (e: Exception) {
             // Android не дал стартовать из фона — попробуем на следующем обходе.
             Log.w(TAG, "не дали поднять службу: $e")
@@ -80,6 +93,6 @@ object Watchdog {
 /** Будильник сторожа, загрузка телефона, обновление приложения. */
 class WatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        Watchdog.ensureRunning(context, intent.action ?: "будильник")
+        Watchdog.ensureRunning(context, intent.action ?: "будильник", fromBackground = true)
     }
 }

@@ -10,7 +10,7 @@ from uzel.i18n import t
 
 from . import SERVER_NAME, SERVER_VERSION
 from .protocol import MethodNotFound, negotiate_protocol, serve
-from .tools import UzelTools
+from .tools import TASK_STATUSES, UzelTools
 
 log = logging.getLogger(__name__)
 
@@ -106,7 +106,7 @@ def tool_specs(lang: str | None = None) -> list[dict]:
                 "properties": {
                     "status": {
                         "type": "string",
-                        "enum": ["open", "done", "all"],
+                        "enum": list(TASK_STATUSES),
                         "description": t("mcp.tool.tasks.status", lang=lang),
                     },
                     "date": {
@@ -130,6 +130,18 @@ def tool_specs(lang: str | None = None) -> list[dict]:
             "name": "privacy",
             "description": t("mcp.tool.privacy", lang=lang),
             "inputSchema": {"type": "object", "properties": {}, "required": []},
+        },
+        {
+            # 1.2.0: утренняя сводка — только чтение, без реплик (приватное не выдаёт).
+            "name": "brief",
+            "description": t("mcp.tool.brief", lang=lang),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": t("mcp.tool.brief.date", lang=lang)},
+                },
+                "required": [],
+            },
         },
     ]
 

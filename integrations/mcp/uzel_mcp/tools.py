@@ -11,10 +11,16 @@ from __future__ import annotations
 import datetime as dt
 
 from uzel.config import Settings
+from uzel.export.obsidian import owner_line
 from uzel.i18n import t
 from uzel.storage import Storage
 
 from .protocol import InvalidParams
+
+# Статусы инструмента задач. 1.1.0: new и delegated — хвосты звонков.
+TASK_STATUSES = ("open", "new", "delegated", "done", "dismissed", "all")
+# Пометка статуса в строке: [?] ждёт разбора, [>] поручено, [-] не задача.
+_STATUS_MARKS = {"done": "[x]", "new": "[?]", "delegated": "[>]", "dismissed": "[-]"}
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -305,8 +311,13 @@ class UzelTools:
     def tasks(
         self, status: str = "open", date: str | None = None, limit: int = 50
     ) -> str:
-        """Задачи: по статусу и, при заданном дне, только этого дня."""
-        if status not in {"open", "done", "all"}:
+        """Задачи: по статусу и, при заданном дне, только этого дня.
+
+        1.1.0: ``new`` — хвосты звонков, ждущие разбора человеком, ``delegated`` —
+        порученные (их и забирает сессия Claude); у хвоста звонка — человек и
+        чьё обязательство: «я → Имя» или «Имя → я».
+        """
+        if status not in TASK_STATUSES:
             raise InvalidParams(t("mcp.err.status"))
 
         status_filter = None if status == "all" else status
@@ -324,9 +335,11 @@ class UzelTools:
 
             lines = []
             for row in rows:
-                mark = "[x]" if row["status"] == "done" else "[ ]"
+                mark = _STATUS_MARKS.get(row["status"], "[ ]")
                 parts = [mark, row["text"]]
-                if row["assignee"]:
+                if row["source"] == "call":
+                    parts.append(f"({owner_line(dict(row))})")
+                elif row["assignee"]:
                     parts.append(f"({row['assignee']})")
                 if row["due"]:
                     parts.append(t("mcp.tasks.due", due=row["due"]))
@@ -367,6 +380,22 @@ class UzelTools:
             lines.append(t("mcp.stats.index", n=build_index(settings).count()))
         except Exception as exc:
             lines.append(t("mcp.stats.index_down", error=exc))
+        return "\n".join(lines)
+
+    def brief(self, date: str | None = None) -> str:
+        """Утренняя сводка на дату (по умолчанию сегодня): итог вчерашних записей
+        и дела. Строится из итогов, задач и хвостов — реплик в ней нет."""
+        from uzel.brief import compose
+        from uzel.pulse import Pulse
+
+        day = self._parse_day(date)
+        with Storage(self.settings.db_path) as storage:
+            result = compose(storage, self.settings, today=day, pulse=Pulse(self.settings.data_dir))
+        lines = list(result["lines"])
+        pending = [r for r in result["records"] if r["status"] == "pending"]
+        if pending:
+            lines.append(t("mcp.brief.pending"))
+            lines += [f"  {r['label']}" for r in pending]
         return "\n".join(lines)
 
     def privacy(self) -> str:

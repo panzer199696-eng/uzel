@@ -202,5 +202,11 @@ def build_router(settings) -> STTRouter:
         if factory is None:
             log.error("неизвестный бэкенд STT в настройках: %s", name)
             continue
-        backends.append(factory())
+        instance = factory()
+        if name == "local" and getattr(settings, "local_giga_enabled", False):
+            from .giga import HybridSTT, installed
+
+            if installed(settings.local_model_dir):
+                instance = HybridSTT(settings.local_model_dir, instance)
+        backends.append(instance)
     return STTRouter(backends, failure_streak=settings.local_failure_streak)

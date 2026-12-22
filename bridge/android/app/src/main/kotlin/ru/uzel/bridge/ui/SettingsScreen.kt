@@ -1,6 +1,8 @@
 package ru.uzel.bridge.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.res.Resources
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -25,11 +27,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -51,6 +56,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,9 +76,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.uzel.bridge.AppViewModel
 import ru.uzel.bridge.BuildConfig
+import ru.uzel.bridge.CallsSync
 import ru.uzel.bridge.Keepalive
+import ru.uzel.bridge.LastExit
 import ru.uzel.bridge.R
-import ru.uzel.bridge.core.CoreClient
+import ru.uzel.bridge.core.ExitKind
+import ru.uzel.bridge.core.healthProbe
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -81,6 +93,7 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
     val res = ctx.resources
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf(vm.prefs.coreUrl) }
+    var remoteUrl by remember { mutableStateOf(vm.prefs.coreUrlRemote) }
     var uid by remember { mutableStateOf(vm.prefs.uid) }
     var token by remember { mutableStateOf(vm.prefs.apiToken) }
     var showToken by remember { mutableStateOf(false) }
@@ -108,6 +121,12 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                         singleLine = true, modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     )
+                    OutlinedTextField(
+                        remoteUrl, { remoteUrl = it }, label = { Text(stringResource(R.string.core_address_remote)) },
+                        supportingText = { Text(stringResource(R.string.core_address_remote_hint)) },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    )
                     OutlinedTextField(uid, { uid = it }, label = { Text(stringResource(R.string.phone_uid)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         token, { token = it }, label = { Text(stringResource(R.string.core_token)) },
@@ -121,22 +140,45 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(onClick = {
-                            vm.saveConnection(url, uid, token)
+                            vm.saveConnection(url, remoteUrl, uid, token)
                             check = res.getString(R.string.saved)
                         }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.save)) }
                         FilledTonalButton(onClick = {
                             check = res.getString(R.string.checking)
                             scope.launch {
-                                val ok = withContext(Dispatchers.IO) { CoreClient(url.trim(), uid).health() }
-                                check = res.getString(if (ok) R.string.core_answers else R.string.core_unavailable)
+                                // Оба адреса проверяются по отдельности: видно, какой именно молчит.
+                                val (home, away) = withContext(Dispatchers.IO) {
+                                    healthProbe(url.trim(), 5_000) to
+                                        (remoteUrl.trim().takeIf { it.isNotEmpty() }?.let { healthProbe(it, 5_000) })
+                                }
+                                check = res.getString(
+                                    when {
+                                        away == null -> if (home) R.string.core_answers else R.string.core_unavailable
+                                        home && away -> R.string.core_answers_both
+                                        home -> R.string.core_answers_home_only
+                                        away -> R.string.core_answers_remote_only
+                                        else -> R.string.core_unavailable
+                                    },
+                                )
                             }
                         }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.check)) }
                         check?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                 }
 
+                CallsSection(vm, openIntent)
+
                 SectionHeader(stringResource(R.string.section_background))
                 Group {
+                    vm.lastExit?.let { e ->
+                        CheckRow(
+                            icon = Icons.Rounded.History,
+                            ok = if (e.kind == ExitKind.FORCED || e.kind == ExitKind.CRASH) false else null,
+                            title = stringResource(R.string.exit_last, whenText(res, e.atMs)),
+                            text = exitText(res, e),
+                            action = null,
+                        )
+                    }
                     // Из модели: она перечитывает это при возврате на экран.
                     val battery = vm.batteryUnrestricted
                     CheckRow(
@@ -145,6 +187,25 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                         title = stringResource(if (battery) R.string.battery_ok else R.string.battery_limited),
                         text = stringResource(R.string.battery_text),
                         action = if (battery) null else stringResource(R.string.action_allow) to { openIntent(Keepalive.batteryIntent(ctx)) },
+                    )
+                    CheckRow(
+                        icon = Icons.Rounded.RocketLaunch,
+                        // Состояние автозапуска система не сообщает — судим по делу:
+                        // мост лежал, хотя должен был подняться, или сторож поднимал его сам.
+                        ok = when {
+                            vm.wakeBlocked -> false
+                            vm.selfRaiseProven -> true
+                            else -> null
+                        },
+                        title = stringResource(
+                            when {
+                                vm.wakeBlocked -> R.string.autostart_title_blocked
+                                vm.selfRaiseProven -> R.string.autostart_title_ok
+                                else -> R.string.autostart_title
+                            },
+                        ),
+                        text = stringResource(R.string.autostart_text) + " " + stringResource(Keepalive.autostartHintRes()),
+                        action = stringResource(R.string.open) to { openIntent(Keepalive.appDetailsIntent(ctx)) },
                     )
                     CheckRow(
                         icon = Icons.Rounded.RocketLaunch,
@@ -249,9 +310,128 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
     }
 }
 
+/**
+ * «Звонки»: записи системного диктофона уходят в ядро вместе с именем, номером и
+ * направлением. Разрешения на аудио и журнал вызовов — только при включении.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun CallsSection(vm: AppViewModel, openIntent: (Intent) -> Unit) {
+    val ctx = LocalContext.current
+    val res = ctx.resources
+    LaunchedEffect(Unit) { vm.refreshCallsStats() }
+    var denied by remember { mutableStateOf(false) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        // Уведомления для карточек — по желанию; без аудио и журнала функция не работает.
+        val ok = CallsSync.missing(ctx).isEmpty()
+        denied = !ok
+        vm.enableCalls(ok)
+    }
+    SectionHeader(stringResource(R.string.section_calls))
+    Group {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.calls_title), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.calls_text), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = vm.callsEnabled,
+                onCheckedChange = { on ->
+                    if (!on) {
+                        vm.disableCalls()
+                    } else {
+                        val need = CallsSync.missing(ctx) +
+                            if (Build.VERSION.SDK_INT >= 33 && !Keepalive.canPostNotifications(ctx)) {
+                                listOf(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                emptyList()
+                            }
+                        if (need.isEmpty()) vm.enableCalls(true) else ask.launch(need.toTypedArray())
+                    }
+                },
+            )
+        }
+        if (denied && !vm.callsEnabled) {
+            // Снэкбара в настройках нет; повторно система может и не спросить — ведём в карточку приложения.
+            Text(stringResource(R.string.calls_no_permission), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            FilledTonalButton(onClick = { openIntent(Keepalive.appDetailsIntent(ctx)) }, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(R.string.calls_open_permissions))
+            }
+        }
+        if (!vm.callsEnabled) return@Group
+
+        // «С какого дня»: конкретные даты понятнее, чем «со дня включения».
+        Text(stringResource(R.string.calls_since), style = MaterialTheme.typography.labelLarge)
+        val zone = ZoneId.systemDefault()
+        val enabledDay = Instant.ofEpochMilli(vm.prefs.callsEnabledAt.takeIf { it > 0 } ?: System.currentTimeMillis())
+            .atZone(zone).toLocalDate()
+        val fmt = DateTimeFormatter.ofPattern(res.getString(R.string.fmt_day), res.locale())
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            listOf(enabledDay, enabledDay.minusDays(7)).forEachIndexed { i, d ->
+                SegmentedButton(
+                    selected = vm.callsRange == i,
+                    onClick = { vm.chooseCallsRange(i) },
+                    shape = SegmentedButtonDefaults.itemShape(i, 2),
+                ) { Text(stringResource(R.string.calls_since_day, d.format(fmt)), maxLines = 1) }
+            }
+        }
+
+        val st = vm.callsStats
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatTile(Icons.Rounded.CloudUpload, st.sent.toString(), stringResource(R.string.calls_sent), Modifier.weight(1f))
+            StatTile(Icons.Rounded.Schedule, st.waiting.toString(), stringResource(R.string.calls_waiting), Modifier.weight(1f))
+            StatTile(
+                Icons.Rounded.ErrorOutline, st.errors.toString(), stringResource(R.string.calls_errors), Modifier.weight(1f),
+                accent = if (st.errors > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+        }
+
+        OutlinedTextField(
+            vm.callsFolder, vm::editCallsFolder,
+            label = { Text(stringResource(R.string.calls_folder)) },
+            supportingText = { Text(stringResource(R.string.calls_folder_hint)) },
+            singleLine = true, modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            FilledTonalButton(onClick = vm::syncCalls, enabled = !vm.callsSyncing, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(R.string.calls_sync_now))
+            }
+            val checked = st.checkedAt
+            Text(
+                if (vm.callsSyncing) stringResource(R.string.checking)
+                else if (checked > 0) stringResource(R.string.calls_checked, agoText(res, checked))
+                else "",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** «Принудительная остановка системой: «…»» — вид остановки и текст системы, если он есть. */
+private fun exitText(res: Resources, e: LastExit): String {
+    val kind = res.getString(
+        when (e.kind) {
+            ExitKind.FORCED -> R.string.exit_forced
+            ExitKind.CRASH -> R.string.exit_crash
+            ExitKind.LOW_MEMORY -> R.string.exit_low_memory
+            ExitKind.UPDATE -> R.string.exit_update
+            ExitKind.NORMAL -> R.string.exit_normal
+            ExitKind.OTHER -> R.string.exit_other
+        },
+    )
+    val why = e.description?.takeIf { it.isNotBlank() } ?: res.getString(R.string.exit_code, e.reason)
+    return "$kind: $why"
+}
+
 @Composable
 private fun Group(content: @Composable () -> Unit) {
-    Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+    Surface(
+        shape = InstrumentLargeRadius,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = instrumentBorder(),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { content() }
     }
 }

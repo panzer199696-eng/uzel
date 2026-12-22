@@ -2,6 +2,7 @@ package ru.uzel.bridge.ui
 
 import android.content.Intent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -60,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -77,7 +78,7 @@ fun NotesScreen(vm: AppViewModel) {
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
@@ -87,7 +88,7 @@ fun NotesScreen(vm: AppViewModel) {
                     onValueChange = { draft = it },
                     placeholder = { Text(stringResource(R.string.note_hint)) },
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(24.dp),
+                    shape = InstrumentRadius,
                     maxLines = 5,
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences,
@@ -104,7 +105,8 @@ fun NotesScreen(vm: AppViewModel) {
                         if (draft.isBlank()) vm.addMoment() else vm.addNote(draft)
                         draft = ""
                     },
-                    modifier = Modifier.size(56.dp),
+                    shape = InstrumentRadius,
+                    modifier = Modifier.size(54.dp),
                 ) {
                     Icon(
                         if (draft.isBlank()) Icons.Rounded.BookmarkAdd else Icons.AutoMirrored.Rounded.Send,
@@ -116,7 +118,7 @@ fun NotesScreen(vm: AppViewModel) {
                 stringResource(R.string.notes_help),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 8.dp, top = 6.dp, end = 64.dp),
+                modifier = Modifier.padding(start = 4.dp, top = 6.dp, end = 64.dp),
             )
         }
         if (vm.notes.isEmpty()) {
@@ -176,7 +178,7 @@ private fun SwipeNote(
                 else Color.Transparent,
                 label = "swipe",
             )
-            Surface(shape = RoundedCornerShape(24.dp), color = color, modifier = Modifier.fillMaxSize()) {
+            Surface(shape = InstrumentRadius, color = color, modifier = Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.CenterEnd) {
                     Icon(Icons.Rounded.Delete, stringResource(R.string.delete), tint = MaterialTheme.colorScheme.onErrorContainer)
                 }
@@ -202,18 +204,23 @@ private fun NoteCard(
     val ctx = LocalContext.current
     val res = ctx.resources
     var menu by remember { mutableStateOf(false) }
-    // Подпись метки — в тон её фону: на закреплённой одно, на обычной другое.
-    val momentInk = if (note.pinned) scheme.onSecondaryContainer else scheme.onTertiaryContainer
+    val momentInk = if (note.pinned) scheme.primary else scheme.tertiary
+    val borderColor = when {
+        note.pinned -> scheme.primary.copy(alpha = 0.4f)
+        note.moment -> scheme.tertiary.copy(alpha = 0.4f)
+        else -> scheme.outlineVariant
+    }
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = InstrumentRadius,
         color = when {
-            note.pinned -> scheme.secondaryContainer
-            note.moment -> scheme.tertiaryContainer
-            else -> scheme.surfaceContainerHigh
+            note.pinned -> scheme.primaryContainer.copy(alpha = 0.35f)
+            note.moment -> scheme.tertiaryContainer.copy(alpha = 0.35f)
+            else -> scheme.surfaceContainer
         },
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth().combinedClickable(onClick = onEdit, onLongClick = { menu = true }),
     ) {
-        Column(Modifier.padding(start = 8.dp, end = 4.dp, top = 8.dp, bottom = 12.dp)) {
+        Column(Modifier.padding(start = 6.dp, end = 4.dp, top = 6.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.Top) {
                 IconButton(onClick = onToggleDone) {
                     Icon(
@@ -225,13 +232,13 @@ private fun NoteCard(
                 Column(Modifier.weight(1f).padding(top = 10.dp)) {
                     if (note.moment) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.Bookmark, null, tint = momentInk, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.size(4.dp))
+                            Icon(Icons.Rounded.Bookmark, null, tint = momentInk, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.size(5.dp))
                             Text(
                                 stringResource(R.string.moment_label, whenText(res, note.createdAt)),
-                                style = MaterialTheme.typography.labelLarge,
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                                 color = momentInk,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Bold,
                             )
                         }
                         if (note.text.isNotBlank()) Spacer(Modifier.height(4.dp))
@@ -246,7 +253,11 @@ private fun NoteCard(
                     }
                     if (!note.moment) {
                         Spacer(Modifier.height(4.dp))
-                        Text(whenText(res, note.createdAt), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+                        Text(
+                            whenText(res, note.createdAt),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = scheme.onSurfaceVariant,
+                        )
                     }
                 }
                 if (note.pinned) {
@@ -285,23 +296,25 @@ private fun NoteCard(
             if (note.moment && link != null) {
                 Surface(
                     onClick = { onOpenConversation(link.id) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = scheme.surface.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(12.dp),
+                    color = scheme.surfaceContainerHigh,
+                    border = instrumentBorder(),
                     modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp),
                 ) {
-                    Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Surface(shape = CircleShape, color = scheme.primaryContainer) {
+                    Row(Modifier.padding(11.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = scheme.primary.copy(alpha = 0.14f)) {
                             Icon(
                                 Icons.Rounded.Forum, null,
-                                tint = scheme.onPrimaryContainer,
-                                modifier = Modifier.padding(8.dp).size(18.dp),
+                                tint = scheme.primary,
+                                modifier = Modifier.padding(7.dp).size(16.dp),
                             )
                         }
-                        Spacer(Modifier.size(12.dp))
+                        Spacer(Modifier.size(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
                                 stringResource(R.string.link_conversation, link.started, link.ended, link.duration),
-                                style = MaterialTheme.typography.labelLarge,
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                fontWeight = FontWeight.SemiBold,
                             )
                             Text(
                                 link.summary ?: statusLabel(res, link.status),

@@ -176,7 +176,13 @@ class BatchStats:
     unloaded: int = 0  # моделей выгружено из видеопамяти между тактами
     purged_audio: int = 0  # файлов звука реплик удалено по TTL
     purged_chunks: int = 0  # обработанных фрагментов очереди удалено по TTL
-    stopped_by: str | None = None  # 'stop-file' | 'time-limit' | 'stt-fused' | None
+    # 1.1.0, звонки с телефона — своя дорожка
+    calls_transcribed: int = 0
+    calls_analysed: int = 0
+    calls_empty: int = 0  # без речи или слишком коротко для разбора
+    calls_failed: int = 0  # попытка не удалась (повтор — следующим батчем)
+    purged_calls: int = 0  # записей звонков удалено по TTL
+    stopped_by: str | None = None  # 'stop-file' | 'time-limit' | 'stt-fused' | 'gpu_busy' | None
 
 
 def _merge_stats(total, part):
@@ -225,6 +231,7 @@ class Worker:
         self._llm_router = llm_router
         self._vad = vad
         self._index = index
+        self._voice_labels: dict[int, str] = {}
 
     # ---------- ленивые зависимости ----------
 
@@ -501,6 +508,9 @@ class Worker:
         export: bool = True,
         allow_cloud: bool | None = None,
         with_transcript: bool | None = None,
+        progress: Callable[[str, int | None, int | None], None] | None = None,
+        drain: bool = False,
+        only_call: str | None = None,
     ) -> BatchStats:
         """Ночной батч: расшифровка → разговоры → качество → NLU → экспорт.
 
@@ -508,8 +518,30 @@ class Worker:
         решением вызывающего, и даже тогда приватные реплики остаются
         локальными (FR-072). ``with_transcript=None`` — флаг сырой расшифровки
         берётся из настроек (``export_transcript``).
+
+        ``progress(этап, сделано, всего)`` — отчёт для кнопки «Расшифровать
+        сейчас»; его сбой прогон не роняет. ``drain=True`` — сначала добрать
+        очередь приёма дешёвым проходом: человек нажал кнопку и ждёт то, что
+        сказано только что, даже если фоновый приём отстал или не запущен.
+
+        ``only_call`` (1.2.0, быстрая дорожка) — только этот звонок: его
+        расшифровка, выгрузка whisper, разбор, выгрузка модели, экспорт его
+        даты. Кулон, склейка и группировка не трогаются; исчерпанные попытки
+        не мешают — человек нажал «Повторить разбор» сам.
+
+        Перед расшифровкой — проверка видеопамяти (``gpu.gpu_busy``): занята —
+        прогон ничего не начинает, ``stopped_by='gpu_busy'`` (ТЗ 23.11, раздел 4).
         """
         settings = self.settings
+
+        def report(stage: str, done: int | None = None, total: int | None = None) -> None:
+            if progress is None:
+                return
+            try:
+                progress(stage, done, total)
+            except Exception:
+                log.debug("отчёт о ходе расшифровки не доставлен", exc_info=True)
+
         if allow_cloud is None:
             # Одно место правды для конвейера и для строки в интерфейсе.
             allow_cloud = privacy_policy.BATCH_ALLOW_CLOUD
@@ -522,22 +554,50 @@ class Worker:
         )
 
         # Такт 0: прерванное возвращается в очередь (критерий A4).
+        report("recover")
         stats.recovered = self.recover()
 
+        # 1.2.0: видеокарту держит другая модель — whisper не влезет, а модель
+        # разбора уйдёт на процессор. Не начинаем, причину видит утренняя сводка.
+        if self._gpu_busy():
+            stats.stopped_by = "gpu_busy"
+            return stats
+
+        if only_call is not None:
+            return self._run_one_call(
+                only_call, stats, started=started, limit_s=limit_s,
+                allow_cloud=allow_cloud, report=report, export=export,
+                with_transcript=with_transcript,
+            )
+
+        if drain:
+            report("ingest")
+            self._drain_queue()
+
         # Такт 0.5: обрывки фраз на стыках фрагментов — в одну реплику.
+        report("stitch")
         self._stitch_pending(stats)
 
-        # Такт 1: расшифровка пачками, свежие первыми.
-        self._transcribe_batches(
-            stats,
-            started=started,
-            size=size,
-            limit_s=limit_s,
-            max_batches=max_batches,
-            allow_cloud=allow_cloud,
+        # Такт 1а (1.1.0): звонки — своя дорожка и раньше кулона: их минуты в
+        # сутки, а карточку звонка телефон ждёт к утру. С кулоном не смешиваются.
+        self._transcribe_calls(
+            stats, started=started, limit_s=limit_s, allow_cloud=allow_cloud, report=report
         )
 
+        # Такт 1: расшифровка пачками, свежие первыми.
+        if stats.stopped_by is None:
+            self._transcribe_batches(
+                stats,
+                started=started,
+                size=size,
+                limit_s=limit_s,
+                max_batches=max_batches,
+                allow_cloud=allow_cloud,
+                report=report,
+            )
+
         # Такт 2: группировка расшифрованного в разговоры.
+        report("group")
         stats.conversations += self._group_conversations(close_after_s=close_after)
 
         # Такт 2.5: whisper вон из видеопамяти. 6 ГБ не держат его и локальную
@@ -545,13 +605,22 @@ class Worker:
         if settings.worker_unload_between_phases:
             stats.unloaded += self._release_stt()
 
-        # Такт 3: фильтр уровня разговора, NLU, сохранение.
-        touched = self._analyse_open_conversations(
-            stats,
-            allow_cloud=allow_cloud,
-            started=started,
-            limit_s=limit_s,
+        # После STT и до разбора. Смешанные реплики видны лишь как интервалы.
+        self._refresh_voice(allow_cloud, None, limit_s-(self.clock()-started))
+        # Такт 3а (1.1.0): разбор звонков — итог и хвосты.
+        touched = self._analyse_calls(
+            stats, allow_cloud=allow_cloud, started=started, limit_s=limit_s, report=report
         )
+
+        # Такт 3: фильтр уровня разговора, NLU, сохранение.
+        if stats.stopped_by != "llm-fused":
+            touched |= self._analyse_open_conversations(
+                stats,
+                allow_cloud=allow_cloud,
+                started=started,
+                limit_s=limit_s,
+                report=report,
+            )
 
         # Конец такта 3: LLM вон из видеопамяти — следующий прогон батча
         # снова получит VRAM под whisper.
@@ -560,6 +629,7 @@ class Worker:
 
         # Такт 4: экспорт.
         if export:
+            report("export")
             transcript_flag = (
                 self.settings.export_transcript
                 if with_transcript is None
@@ -569,8 +639,84 @@ class Worker:
 
         # Такт 5: сырой звук по TTL (FR-042). До P11.2 его звала только
         # `uzel purge`, и звук копился бессрочно: ~600 МБ в сутки (находка 7).
+        report("purge")
         self._purge(stats)
         return stats
+
+    def _refresh_voice(self, allow_cloud, only_call, remaining):
+        self._voice_labels = {}
+        if allow_cloud or not (self.settings.data_dir / "voice" / "profile.json").is_file():
+            return
+        from .owner_voice import safe_refresh
+        self._voice_labels = safe_refresh(
+            self.storage, self.settings, only_call, budget=max(0, min(600,remaining/3))
+        )
+
+    def _gpu_busy(self) -> bool:
+        from .gpu import gpu_busy
+
+        try:
+            return gpu_busy(self.settings)
+        except Exception:
+            log.debug("проверка видеопамяти не удалась", exc_info=True)
+            return False
+
+    def _run_one_call(
+        self,
+        call_id: str,
+        stats: BatchStats,
+        *,
+        started: float,
+        limit_s: float,
+        allow_cloud: bool,
+        report: Callable[..., None],
+        export: bool,
+        with_transcript: bool | None,
+    ) -> BatchStats:
+        """Быстрая дорожка: один звонок от записи до итога (ТЗ 23.11, раздел 3)."""
+        settings = self.settings
+        self._transcribe_calls(
+            stats, started=started, limit_s=limit_s, allow_cloud=allow_cloud,
+            report=report, only=call_id,
+        )
+        if settings.worker_unload_between_phases:
+            stats.unloaded += self._release_stt()
+        touched = set()
+        if stats.stopped_by is None:
+            self._refresh_voice(allow_cloud, call_id, limit_s-(self.clock()-started))
+            touched = self._analyse_calls(
+                stats, allow_cloud=allow_cloud, started=started, limit_s=limit_s,
+                report=report, only=call_id,
+            )
+        if settings.worker_unload_between_phases:
+            stats.unloaded += self._release_llm()
+        if export and touched:
+            report("export")
+            transcript_flag = (
+                settings.export_transcript if with_transcript is None else with_transcript
+            )
+            self._export(touched, stats, with_transcript=transcript_flag)
+        return stats
+
+    def _drain_queue(self, *, max_passes: int = 200) -> int:
+        """Добирает очередь приёма до пустой. Возвращает число фрагментов.
+
+        С фоновым приёмом это безопасно: фрагмент берётся переносом файла,
+        двум процессам один и тот же не достанется.
+        """
+        taken = 0
+        for _ in range(max_passes):
+            try:
+                part = self.ingest_once()
+            except Exception:
+                log.exception("добор очереди перед расшифровкой не удался")
+                break
+            taken += part.chunks
+            if part.chunks == 0 or part.stopped_by is not None:
+                break
+        if taken:
+            log.info("перед расшифровкой добрано фрагментов из очереди: %d", taken)
+        return taken
 
     def _stitch_pending(self, stats: BatchStats) -> None:
         """Склеивает нерасшифрованные реплики, разрезанные стыком фрагментов.
@@ -631,6 +777,7 @@ class Worker:
         try:
             stats.purged_audio += self.storage.purge_audio(ttl)
             stats.purged_chunks += self.queue.purge_done(ttl)
+            stats.purged_calls += self.storage.purge_call_audio(ttl)
         except Exception:
             log.exception("очистка по TTL не удалась")
 
@@ -643,9 +790,15 @@ class Worker:
         limit_s: float,
         max_batches: int | None,
         allow_cloud: bool,
+        report: Callable[..., None] | None = None,
     ) -> None:
         settings = self.settings
         fused = False
+        seen = 0  # реплик пройдено (расшифровано или отказано) — для прогресса
+        total = None
+        if report is not None:
+            total = self.storage.count_pending_utterances()
+            report("transcribe", 0, total)
         # Язык распознавания на весь прогон: при auto короткие реплики берут
         # язык уверенно распознанных длинных (stt/language.py).
         picker = LanguagePicker(
@@ -675,6 +828,10 @@ class Worker:
                 # Сортировка устойчивая — при равной длине свежие по-прежнему первыми.
                 rows = sorted(rows, key=lambda item: -(item.speech_seconds or 0.0))
             for row in rows:
+                seen += 1
+                if report is not None:
+                    # total мог вырасти: приём идёт параллельно.
+                    report("transcribe", seen - 1, max(total or 0, seen))
                 samples = self._load_utterance_audio(row, stats)
                 if samples is None:
                     continue
@@ -759,6 +916,283 @@ class Worker:
             return None
         return samples
 
+    # ---------- дорожка звонков (1.1.0) ----------
+
+    def _transcribe_calls(
+        self,
+        stats: BatchStats,
+        *,
+        started: float,
+        limit_s: float,
+        allow_cloud: bool,
+        report: Callable[..., None] | None = None,
+        only: str | None = None,
+    ) -> None:
+        """Такт 1а: запись звонка → 16 кГц → VAD → STT → один разговор на звонок.
+
+        Сбой одного звонка не роняет батч: он помечается ``failed`` и
+        повторяется следующими батчами, пока не кончатся попытки.
+        """
+        from .calls import MAX_ATTEMPTS, CallDecoderUnavailable
+
+        if only is None:
+            rows = self.storage.calls_to_transcribe(max_attempts=MAX_ATTEMPTS)
+        else:
+            # Ручной повтор: исчерпанные попытки не мешают.
+            rows = [
+                row for row in self.storage.calls_to_transcribe(max_attempts=10**9)
+                if row["call_id"] == only
+            ]
+        if not rows:
+            return
+        settings = self.settings
+        picker = LanguagePicker(
+            settings.stt_language,
+            seed=self.storage.recent_language()
+            if whisper_language(settings.stt_language) is None
+            else None,
+        )
+        for number, call in enumerate(rows):
+            if report is not None:
+                report("calls", number, len(rows))
+            if settings.worker_stop_file.exists():
+                stats.stopped_by = "stop-file"
+                break
+            if self.clock() - started >= limit_s:
+                stats.stopped_by = "time-limit"
+                break
+            call_id = call["call_id"]
+            try:
+                outcome = self._transcribe_call(call, picker, allow_cloud=allow_cloud)
+            except LocalBackendFused:
+                # Модель отказала N раз подряд — звонок ждёт починки, попытку не тратим.
+                stats.stopped_by = "stt-fused"
+                break
+            except CallDecoderUnavailable as exc:
+                log.error("звонки не расшифрованы: %s", exc)
+                stats.stopped_by = "decoder-unavailable"
+                break
+            except Exception as exc:
+                log.warning("звонок %s не расшифрован: %s", call_id, exc)
+                self.storage.fail_call(call_id, str(exc))
+                stats.calls_failed += 1
+                continue
+            if outcome == "empty":
+                stats.calls_empty += 1
+            else:
+                stats.calls_transcribed += 1
+
+    def _transcribe_call(self, call, picker: LanguagePicker, *, allow_cloud: bool) -> str:
+        """Один звонок. ``'empty'`` — речи нет; ``'transcribed'`` — расшифрован.
+
+        Реплики звонка — с внешним id ``call:<call_id>:<N>``: повтор после сбоя
+        не плодит дублей и не расшифровывает уже расшифрованное.
+        """
+        from .calls import decode_call_audio, split_long_utterances
+
+        settings = self.settings
+        sr = settings.sample_rate
+        call_id = call["call_id"]
+        path = call["audio_path"]
+        if not path or not Path(path).exists():
+            raise FileNotFoundError(f"файла записи нет: {path}")
+        samples = decode_call_audio(path, sr)
+        duration = len(samples) / float(sr)
+        speech = detect_speech(
+            samples,
+            sr,
+            vad=self.vad,
+            threshold=settings.vad_threshold,
+            min_speech_ms=settings.min_speech_ms,
+            min_silence_ms=settings.min_silence_ms,
+            speech_pad_ms=settings.speech_pad_ms,
+        )
+        now = self.clock()
+        if not speech:
+            self.storage.update_call(
+                call_id,
+                status="empty",
+                error=None,
+                transcribed_at=now,
+                duration_s=call["duration_s"] or round(duration, 1),
+            )
+            return "empty"
+
+        start = float(call["started_at"])
+        # Предел длины реплики звонка: звонок без пауз иначе уходит в whisper
+        # одним куском на 10 минут (находка на настоящих записях).
+        utterances = split_long_utterances(
+            merge_utterances(speech, gap_ms=settings.utterance_gap_ms),
+            settings.calls_max_utterance_s,
+        )
+        external = f"call:{call_id}"
+        cid = self.storage.find_conversation_by_external(external)
+        if cid is None:
+            cid = self.storage.open_conversation(
+                uid=call["uid"],
+                started_at=start,
+                external_id=external,
+                source="call",
+                person_id=call["person_id"],
+            )
+        self.storage.update_call(call_id, conversation_id=cid)
+        self.storage.set_conversation_span(
+            cid,
+            started_at=start,
+            ended_at=start + duration,
+            speech_seconds=sum(u.speech_duration for u in utterances),
+        )
+
+        router = self._ensure_stt()
+        failed: list[str] = []
+        for index, utterance in enumerate(utterances):
+            ext_id = f"{external}:{index}"
+            row = self.storage.find_utterance_by_external(ext_id)
+            lo = max(0, int(utterance.start * sr))
+            hi = min(len(samples), int(utterance.end * sr))
+            piece = samples[lo:hi]
+            if row is None:
+                audio = settings.audio_dir / f"call-{call_id}-{index:03d}.wav"
+                write_wav(audio, piece, sr)
+                uid = self.storage.add_utterance(
+                    uid=call["uid"],
+                    started_at=start + utterance.start,
+                    ended_at=start + utterance.end,
+                    speech_seconds=utterance.speech_duration,
+                    conversation_id=cid,
+                    audio_path=str(audio),
+                    external_id=ext_id,
+                )
+                row = self.storage.get_utterance(uid)
+            if row.status == "transcribed":
+                continue
+            seconds = len(piece) / float(sr)
+            try:
+                result = router.transcribe(
+                    piece, sr, language=picker.choose(seconds), allow_cloud=allow_cloud
+                )
+            except TranscriptionError as exc:
+                self.storage.mark_failed(row.id)
+                failed.append(str(exc))
+                continue
+            self.storage.set_transcript(
+                row.id, text=result.text, language=result.language, backend=result.backend
+            )
+            picker.observe(
+                result.language,
+                probability=(result.raw or {}).get("language_probability"),
+                seconds=seconds,
+            )
+            try:
+                self.index.upsert(
+                    row.id,
+                    result.text,
+                    payload={
+                        "started_at": row.started_at,
+                        "uid": row.uid,
+                        "language": result.language,
+                        "backend": result.backend,
+                        "source": "call",
+                    },
+                )
+            except Exception:
+                log.exception("смысловой индекс не принял реплику звонка %d", row.id)
+        if failed:
+            raise RuntimeError(f"не расшифровано кусков: {len(failed)}: {failed[-1]}")
+        self.storage.update_call(
+            call_id,
+            status="transcribed",
+            error=None,
+            transcribed_at=now,
+            duration_s=call["duration_s"] or round(duration, 1),
+        )
+        return "transcribed"
+
+    def _analyse_calls(
+        self,
+        stats: BatchStats,
+        *,
+        allow_cloud: bool,
+        started: float,
+        limit_s: float,
+        report: Callable[..., None] | None = None,
+        only: str | None = None,
+    ) -> set[date]:
+        """Такт 3а: итог и хвосты каждого расшифрованного звонка. Тронутые даты."""
+        from .calls import MAX_ATTEMPTS
+
+        touched: set[date] = set()
+        if only is None:
+            rows = self.storage.calls_to_analyse(max_attempts=MAX_ATTEMPTS)
+        else:
+            rows = [
+                row for row in self.storage.calls_to_analyse(max_attempts=10**9)
+                if row["call_id"] == only
+            ]
+        for number, call in enumerate(rows):
+            if report is not None:
+                report("analyse", number, len(rows))
+            if self.settings.worker_stop_file.exists():
+                stats.stopped_by = "stop-file"
+                break
+            if self.clock() - started >= limit_s:
+                stats.stopped_by = "time-limit"
+                break
+            try:
+                outcome = self._analyse_call(call, allow_cloud=allow_cloud)
+            except LlmLocalFused as exc:
+                stats.stopped_by = "llm-fused"
+                log.error("разбор звонков остановлен: %s", exc)
+                break
+            except Exception as exc:
+                log.warning("звонок %s не разобран: %s", call["call_id"], exc)
+                self.storage.fail_call(call["call_id"], str(exc))
+                stats.calls_failed += 1
+                continue
+            if outcome == "empty":
+                stats.calls_empty += 1
+            else:
+                stats.calls_analysed += 1
+                touched.add(datetime.fromtimestamp(call["started_at"]).date())
+        return touched
+
+    def _analyse_call(self, call, *, allow_cloud: bool) -> str:
+        """Разбор одного звонка. Пустой или слишком короткий — ``'empty'`` без модели."""
+        from .nlu import store_call_result
+
+        cid = call["conversation_id"]
+        if cid is None:
+            raise RuntimeError("у расшифрованного звонка нет разговора")
+        rows = [row for row in self.storage.utterances_of(cid) if (row.text or "").strip()]
+        text = " ".join(row.text.strip() for row in rows)
+        if len(text) < self.settings.calls_min_chars or len(text.split()) < 3:
+            self.storage.close_conversation(cid, status="empty")
+            self.storage.update_call(call["call_id"], status="empty", error=None)
+            return "empty"
+        transcript = "\n".join(
+            f"[{_hhmm(row.started_at)}] {self._voice_labels.get(row.id, '')}{row.text.strip()}"
+            for row in rows
+        )
+        person = call["person"] or call["name"] or call["number"]
+        day = datetime.fromtimestamp(call["started_at"]).date()
+        try:
+            result = NluProcessor(
+                self.llm_router,
+                max_chars=self.settings.nlu_max_chars,
+                user_role=self.settings.user_role,
+                user_vocab=self.settings.user_vocab,
+            ).analyse_call(transcript, person=person, allow_cloud=allow_cloud, day=day)
+        except NluError as exc:
+            raise RuntimeError(f"разбор не удался: {exc}") from exc
+        store_call_result(self.storage, cid, result)
+        self.storage.update_call(
+            # До миллисекунд: телефон возвращает это число в ?since= десятичной
+            # записью, и сравнение «строго позже» не должно спотыкаться о хвост
+            # двоичной дроби.
+            call["call_id"], status="analysed", error=None, analysed_at=round(self.clock(), 3)
+        )
+        return "analysed"
+
     def _group_conversations(self, *, close_after_s: float) -> int:
         """Собирает разговоры из расшифрованных реплик. Возвращает число новых.
 
@@ -803,6 +1237,7 @@ class Worker:
         allow_cloud: bool,
         started: float,
         limit_s: float,
+        report: Callable[..., None] | None = None,
     ) -> set[date]:
         """Такт 3 по каждому открытому разговору. Возвращает тронутые даты.
 
@@ -813,7 +1248,11 @@ class Worker:
         """
         thresholds = Thresholds.from_settings(self.settings)
         touched: set[date] = set()
-        for row in self.storage.conversations_with_status("open"):
+        # Разговоры-звонки разбирает своя дорожка (_analyse_calls) своим промптом.
+        open_rows = self.storage.conversations_with_status("open", source="pendant")
+        for number, row in enumerate(open_rows):
+            if report is not None:
+                report("analyse", number, len(open_rows))
             if self.settings.worker_stop_file.exists():
                 stats.stopped_by = "stop-file"
                 break
@@ -902,7 +1341,8 @@ class Worker:
             return
 
         transcript = "\n".join(
-            f"[{_hhmm(row.started_at)}] {row.text}" for row in accepted_rows if row.text
+            f"[{_hhmm(row.started_at)}] {self._voice_labels.get(row.id, '')}{row.text}"
+            for row in accepted_rows if row.text
         )
         # Карта «ЧЧ:ММ → абсолютное время» по тем же принятым репликам, из
         # которых собран транскрипт: факт с таймкодом получает точное said_at.
@@ -1020,13 +1460,24 @@ class Worker:
         if not rows:
             return 0
         tasks: list[dict] = []
+        delegated: list[dict] = []
         for row in rows:
             task = dict(row)
             started = self.storage.conversation_started_at(task["conversation_id"])
             if started is not None:
                 task["conversation_started_at"] = started
-            tasks.append(task)
+            # 1.1.0: порученное из звонков — отдельным блоком «Поручено».
+            if task.get("source") == "call" and task.get("status") == "delegated":
+                delegated.append(task)
+            else:
+                tasks.append(task)
         fresh = append_tasks(self.settings.tasks_note_path, tasks)
+        if delegated:
+            fresh += append_tasks(
+                self.settings.tasks_note_path,
+                delegated,
+                heading=t("export.tasks.delegated_heading"),
+            )
         # Дедуп живёт в БД (tasks.exported_at): повторный прогон не пишет
         # задачи заново. Порядок строгий: сначала файл, потом пометка.
         self.storage.mark_tasks_exported([row["id"] for row in rows])
@@ -1065,6 +1516,15 @@ class Worker:
             accepted = sum(
                 1 for item in utterance_rows if not is_rejected(item) and item.text
             )
+            # 1.1.0: у звонка в заметке — пометка и имя; хвосты — только
+            # разобранные человеком (new и dismissed в vault не идут).
+            is_call = row["source"] == "call"
+            person = self.storage.person_name(row["person_id"])
+            task_rows = [
+                task
+                for task in self.storage.tasks_of(cid)
+                if not is_call or task["status"] in ("open", "delegated", "done")
+            ]
             topics: list[str] = []
             people: list[str] = []
             for tag in self.storage.tags_of(cid):
@@ -1086,8 +1546,12 @@ class Worker:
                         for r in self.storage.fact_rows_of(cid)
                     ],
                     tasks=[
-                        {**dict(task), "conversation_started_at": row["started_at"]}
-                        for task in self.storage.tasks_of(cid)
+                        {
+                            **dict(task),
+                            "conversation_started_at": row["started_at"],
+                            "person": person,
+                        }
+                        for task in task_rows
                     ],
                     topics=topics,
                     people=people,
@@ -1099,6 +1563,8 @@ class Worker:
                     ],
                     accepted=accepted,
                     rejected=rejected,
+                    source=row["source"],
+                    person=person,
                 )
             )
         return views

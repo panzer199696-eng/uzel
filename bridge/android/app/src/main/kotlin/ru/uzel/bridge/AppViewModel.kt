@@ -14,23 +14,52 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.uzel.bridge.core.ApiResult
+import ru.uzel.bridge.core.BatchState
 import ru.uzel.bridge.core.BridgeSnapshot
+import ru.uzel.bridge.core.CALLBACK_WINDOW_MS
+import ru.uzel.bridge.core.CallJournal
+import ru.uzel.bridge.core.CallLedger
+import ru.uzel.bridge.core.CallRemote
+import ru.uzel.bridge.core.Callback
+import ru.uzel.bridge.core.PcAudio
+import ru.uzel.bridge.core.Reminders
+import ru.uzel.bridge.core.ExitDiagnosis
+import ru.uzel.bridge.core.Tail
+import ru.uzel.bridge.core.TailAction
+import ru.uzel.bridge.core.TailsList
+import ru.uzel.bridge.core.callbacks
+import ru.uzel.bridge.core.pruneHidden
+import ru.uzel.bridge.core.CoreRoute
 import ru.uzel.bridge.core.ConversationCard
 import ru.uzel.bridge.core.ConversationDetail
 import ru.uzel.bridge.core.CoreApi
 import ru.uzel.bridge.core.CoreClient
 import ru.uzel.bridge.core.CoreStatus
+import ru.uzel.bridge.core.WakeHealth
 import ru.uzel.bridge.core.DayFeed
 import ru.uzel.bridge.core.FailReason
 import ru.uzel.bridge.core.Note
 import ru.uzel.bridge.core.PrivacyState
 import ru.uzel.bridge.core.SearchResult
 import ru.uzel.bridge.core.conversationAt
+import ru.uzel.bridge.ui.hm
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
-enum class Tab { HOME, DAY, NOTES, SEARCH }
+enum class Tab { HOME, DAY, TAILS, NOTES, SEARCH }
+
+/** Разделы вкладки «Хвосты». */
+enum class TailSection { NEW, MINE, THEIRS, CALLBACKS }
+
+/** Счётчики раздела «Звонки» в настройках: итог последнего прохода. */
+data class CallsStats(val sent: Int, val waiting: Int, val errors: Int, val checkedAt: Long)
+
+/** Звонок с телефона в «Дне» (1.3.0): найден журналом; [delivered] — ядро подтвердило приём файла. */
+data class PhoneCall(val entry: CallLedger.Entry, val delivered: Boolean)
+
+/** Что можно отменить из снэкбара: хвост до действия. */
+data class TailUndo(val before: Tail, val text: String)
 
 /** Загружаемое значение: пока грузится, что пришло, почему не пришло. */
 data class Loadable<T>(val value: T? = null, val loading: Boolean = false, val error: String? = null)
@@ -47,9 +76,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- мост ----
     var snapshot by mutableStateOf(BridgeSnapshot())
         private set
+
+    /**
+     * «Сейчас» для экрана, обновляется раз в секунду вместе со снимком. Без него
+     * экран считал свежесть снимка по времени последней перерисовки: служба
+     * умерла, снимок перестал меняться, перерисовки нет — и «Слушаю» висело вечно.
+     */
+    var nowMs by mutableStateOf(System.currentTimeMillis())
+        private set
     var bridgeWanted by mutableStateOf(prefs.autoStart)
         private set
     var batteryUnrestricted by mutableStateOf(true)
+        private set
+
+    /** Телефон не дал мосту подняться самому — показать, как это исправить. */
+    var wakeBlocked by mutableStateOf(prefs.wakeBlocked)
+        private set
+
+    /** Сколько минут мост молчал, когда это заметили. */
+    var wakeSilenceMin by mutableStateOf(0L)
+        private set
+
+    /** Сторож хоть раз сам поднял мост из фона — автозапуск точно работает. */
+    val selfRaiseProven: Boolean get() = prefs.selfRaisedAt > 0
+
+    /** Человек включил автозапуск в настройках телефона — предупреждение убрать. */
+    fun confirmAutostartFixed() {
+        prefs.wakeBlocked = false
+        wakeBlocked = false
+    }
+
+    private fun checkWakeHealth() {
+        val last = BridgeSnapshot.readFrom(Watchdog.snapshotFile(ctx)).writtenAt
+        val now = System.currentTimeMillis()
+        if (WakeHealth.blocked(
+                wanted = prefs.autoStart,
+                serviceAlive = RecorderService.alive,
+                lastAliveAt = last,
+                now = now,
+                uptimeMs = android.os.SystemClock.elapsedRealtime(),
+            )
+        ) {
+            prefs.wakeBlocked = true
+            wakeSilenceMin = WakeHealth.silenceMinutes(last, now)
+        }
+        wakeBlocked = prefs.wakeBlocked
+    }
+
+    /** «Последний звук на ПК» на экране «Кулон»: по последнему пульсу, который принесла служба. */
+    var pcAudio by mutableStateOf(PcAudio.line(prefs.pulse, prefs.lastReportOkAt, System.currentTimeMillis()))
         private set
 
     // ---- ядро ----
@@ -60,6 +135,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var privacy by mutableStateOf<PrivacyState?>(null)
         private set
     var privacyBusy by mutableStateOf(false)
+        private set
+    /** Идёт запрос «расшифровать» / «остановить» — кнопки гасим, чтобы не слать дважды. */
+    var batchBusy by mutableStateOf(false)
         private set
 
     // ---- день ----
@@ -76,6 +154,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var transcriptShown by mutableStateOf(false)
         private set
 
+    // ---- звонки с телефона в «Дне» (быстрая дорожка, 1.3.0) ----
+    var phoneCalls by mutableStateOf<List<PhoneCall>>(emptyList())
+        private set
+
+    /** Что ПК знает о звонке (`GET /ui/api/calls/{id}`), по `call_id`. */
+    val callRemote = mutableStateMapOf<String, CallRemote>()
+
+    /** Отказ запуска (409) или сбой связи при запуске — показать в карточке. */
+    val callNotice = mutableStateMapOf<String, String>()
+
+    /** Звонки, по которым идёт запрос запуска, — кнопку гасим. */
+    val callBusy = mutableStateMapOf<String, Boolean>()
+    private var phoneCallsJob: Job? = null
+    private var phoneCallsDate: LocalDate? = null
+
     // ---- заметки ----
     var notes by mutableStateOf<List<Note>>(emptyList())
         private set
@@ -87,6 +180,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var search by mutableStateOf(Loadable<SearchResult>())
         private set
 
+    // ---- хвосты ----
+    var tails by mutableStateOf(Loadable<TailsList>())
+        private set
+    var tailSection by mutableStateOf(TailSection.NEW)
+
+    /** Звонок, на котором открыть «Хвосты» (касание карточки-уведомления). */
+    var focusCallId by mutableStateOf<String?>(null)
+        private set
+
+    /** Хвосты, по которым идёт запрос, — их кнопки гасим. */
+    val tailBusy = mutableStateMapOf<Long, Boolean>()
+    var tailUndo by mutableStateOf<TailUndo?>(null)
+        private set
+
+    /** «Напомнить сегодня»: id хвоста → время (мс); только телефон. */
+    var reminders by mutableStateOf(Reminders.active(prefs.reminders, System.currentTimeMillis()))
+        private set
+
+    /** Хвост, для которого открыт выбор времени напоминания. */
+    var remindPickFor by mutableStateOf<Tail?>(null)
+        private set
+
+    /** Новых хвостов — для значка на вкладке: из статуса ядра, пока его нет — из сигнала службы. */
+    val tailsNew: Int get() = coreStatus?.tails?.new ?: tails.value?.counts?.new ?: prefs.tailsNew
+
+    var callbackList by mutableStateOf<List<Callback>>(emptyList())
+        private set
+    var callLogAllowed by mutableStateOf(false)
+        private set
+
+    // ---- звонки ----
+    var callsEnabled by mutableStateOf(prefs.callsEnabled)
+        private set
+    var callsRange by mutableStateOf(prefs.callsRange)
+        private set
+    var callsFolder by mutableStateOf(prefs.callsFolder)
+        private set
+    var callsStats by mutableStateOf(readCallsStats())
+        private set
+    var callsSyncing by mutableStateOf(false)
+        private set
+
+    // ---- живучесть ----
+    var lastExit by mutableStateOf<LastExit?>(null)
+        private set
+    private var exitAckedAt by mutableStateOf(prefs.exitAckedAt)
+
+    /** Красная карточка на главном: систему поймали на принудительной остановке моста. */
+    val exitAlert: Boolean
+        get() = lastExit?.let { ExitDiagnosis.alert(it.kind, it.atMs, exitAckedAt, bridgeWanted) } == true
+
+    fun ackExit() {
+        val at = lastExit?.atMs ?: return
+        prefs.exitAckedAt = at
+        exitAckedAt = at
+    }
+
     // ---- настройки ----
     var themeMode by mutableStateOf(prefs.themeMode)
         private set
@@ -97,9 +247,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
 
     private var pollJob: Job? = null
+    private var coreJob: Job? = null
     private val dayCache = HashMap<LocalDate, DayFeed>()
 
-    private fun api() = CoreApi(prefs.coreUrl, prefs.apiToken)
+    private fun route() = CoreRoute.shared(prefs.coreUrl, prefs.coreUrlRemote)
+
+    private fun api() = CoreApi(prefs.coreUrl, prefs.apiToken, route = route())
+
+    /** Ядро сейчас отвечает по запасному адресу — телефон вне домашней сети. */
+    var coreViaRemote by mutableStateOf(false)
+        private set
 
     /** Причина отказа ядра — на языке телефона. */
     private fun ApiResult.Fail.text(): String = when (reason) {
@@ -115,20 +272,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         bridgeWanted = prefs.autoStart
         batteryUnrestricted = Keepalive.ignoresBatteryOptimizations(ctx)
         reloadNotes()
+        // Сначала диагноз (по снимку мёртвой службы), потом подъём: иначе
+        // свежий снимок сотрёт след того, что мост молчал.
+        checkWakeHealth()
         if (bridgeWanted) Watchdog.ensureRunning(ctx, "экран открыт")
         pollJob?.cancel()
         pollJob = viewModelScope.launch {
             var tick = 0
             while (isActive) {
-                snapshot = withContext(Dispatchers.IO) {
+                val read = withContext(Dispatchers.IO) {
                     BridgeSnapshot.readFrom(Watchdog.snapshotFile(ctx))
                 }
-                if (tick % 10 == 0) refreshCore()
+                // Службы в процессе нет — что бы ни было в файле, мост не работает.
+                snapshot = if (RecorderService.alive) read else read.copy(running = false, connected = false)
+                nowMs = System.currentTimeMillis()
+                pcAudio = PcAudio.line(prefs.pulse, prefs.lastReportOkAt, nowMs)
+                // Мост должен работать, а не работает — поднимаем сразу, не ждём будильника.
+                if (bridgeWanted && !RecorderService.alive && tick % 5 == 0) {
+                    Watchdog.ensureRunning(ctx, "экран открыт")
+                }
+                // Пока идёт расшифровка — ядро раз в 3 с (этап и прогресс), иначе раз в 10 с.
+                // Предыдущий опрос ещё висит (ядро не отвечает) — новый не плодим.
+                val every = if (coreStatus?.batch?.running == true) 3 else 10
+                if (tick % every == 0 && coreJob?.isActive != true) refreshCore()
+                // Карточки звонков в «Дне»: доставка — раз в 10 с, идущий разбор — раз в 4 с (контракт v2, п. 3).
+                if (tab == Tab.DAY) {
+                    val polling = phoneCalls.any { (callRemote[it.entry.callId] as? CallRemote.Known)?.state?.status == "processing" }
+                    if (tick % (if (polling) 4 else 10) == 0) refreshPhoneCalls()
+                }
                 tick++
                 delay(1_000)
             }
         }
         if (day.value == null) loadDay()
+        reminders = Reminders.active(prefs.reminders, System.currentTimeMillis())
+        viewModelScope.launch {
+            lastExit = withContext(Dispatchers.IO) { ExitInfo.last(ctx) }
+        }
+        // Звонки отправляются и при открытии приложения, не только службой.
+        syncCalls()
+        if (tab == Tab.TAILS) {
+            loadTails()
+            loadCallbacks()
+        }
     }
 
     fun onPause() {
@@ -156,18 +342,86 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- ядро ----
 
     fun refreshCore() {
-        viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) { CoreClient(prefs.coreUrl, prefs.uid).health() }
+        coreJob = viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                CoreClient(prefs.coreUrl, prefs.uid, route = route()).health()
+            }
             coreOnline = ok
+            coreViaRemote = ok && route().onFallback
             if (!ok) return@launch
             when (val r = withContext(Dispatchers.IO) { api().status() }) {
                 is ApiResult.Ok -> {
+                    val wasRunning = coreStatus?.batch?.running == true
+                    val tailsBefore = coreStatus?.tails
                     coreStatus = r.value
+                    // Ядро разобрало новое — открытый список «Хвостов» перечитываем сам.
+                    if (tab == Tab.TAILS && tailsBefore != null && r.value.tails != tailsBefore) loadTails()
                     privacy = r.value.privacy ?: privacy
+                    if (wasRunning && r.value.batch?.running != true) onBatchFinished()
                 }
                 is ApiResult.Fail -> if (r.code == 401) message = r.text()
             }
         }
+    }
+
+    // ---- расшифровка по кнопке (ядро 1.0.0+) ----
+
+    fun startBatch() {
+        if (batchBusy) return
+        batchBusy = true
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) { api().startBatch() }
+            message = when (r) {
+                is ApiResult.Ok -> {
+                    applyBatch(r.value.batch)
+                    when {
+                        r.value.started -> ctx.getString(R.string.batch_started)
+                        r.value.reason == "already_running" -> ctx.getString(R.string.batch_why_running)
+                        r.value.reason == "stop_file" -> ctx.getString(R.string.batch_why_paused)
+                        else -> ctx.getString(R.string.batch_spawn_failed)
+                    }
+                }
+                is ApiResult.Fail -> batchFailText(r, R.string.batch_failed)
+            }
+            batchBusy = false
+            if (r is ApiResult.Ok && r.value.batch == null) refreshCore()
+        }
+    }
+
+    fun stopBatch() {
+        if (batchBusy) return
+        batchBusy = true
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) { api().stopBatch() }
+            message = when (r) {
+                is ApiResult.Ok -> {
+                    applyBatch(r.value.batch)
+                    ctx.getString(if (r.value.stopped) R.string.batch_stopped else R.string.batch_not_stopped)
+                }
+                is ApiResult.Fail -> batchFailText(r, R.string.batch_stop_failed)
+            }
+            batchBusy = false
+            if (r is ApiResult.Ok && r.value.batch == null) refreshCore()
+        }
+    }
+
+    private fun batchFailText(r: ApiResult.Fail, template: Int): String =
+        if (r.reason == FailReason.OFFLINE) ctx.getString(R.string.batch_offline)
+        else ctx.getString(template, r.text())
+
+    /** Состояние расшифровки из ответа start/stop — сразу на экран, не дожидаясь опроса. */
+    private fun applyBatch(batch: BatchState?) {
+        if (batch == null) return
+        val current = coreStatus ?: return
+        val wasRunning = current.batch?.running == true
+        coreStatus = current.copy(batch = batch)
+        if (wasRunning && !batch.running) onBatchFinished()
+    }
+
+    /** Расшифровка закончилась: новые разговоры могли лечь в любой день — ленты перечитываем. */
+    private fun onBatchFinished() {
+        dayCache.keys.retainAll(setOf(date))
+        if (day.value != null) loadDay(force = true)
     }
 
     fun mute(minutes: Int) = privacyCall { it.mute(minutes) }
@@ -203,6 +457,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadDay(force: Boolean = false) {
         val target = date
+        refreshPhoneCalls(restart = true)
         val cached = dayCache[target]
         day = Loadable(cached, loading = true)
         viewModelScope.launch {
@@ -320,6 +575,277 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- хвосты ----
+
+    /** Открыть «Хвосты» (из уведомления, виджета); [callId] — звонок, на котором встать. */
+    fun openTails(callId: String?) {
+        tab = Tab.TAILS
+        showSettings = false
+        tailSection = TailSection.NEW
+        focusCallId = callId
+        loadTails()
+        loadCallbacks()
+    }
+
+    fun clearFocus() {
+        focusCallId = null
+    }
+
+    fun loadTails() {
+        tails = Loadable(tails.value, loading = true)
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                api().tails().also { if (it is ApiResult.Ok) TailsWidget.save(ctx, it.value) }
+            }
+            tails = when (r) {
+                is ApiResult.Ok -> Loadable(r.value)
+                // Старое ядро без хвостов — 404: говорим прямо, а не «не найдено».
+                is ApiResult.Fail -> Loadable(
+                    tails.value,
+                    error = if (r.reason == FailReason.NOT_FOUND) ctx.getString(R.string.tails_old_core) else r.text(),
+                )
+            }
+        }
+    }
+
+    fun tailAction(tail: Tail, action: TailAction) {
+        if (tailBusy[tail.id] == true) return
+        tailBusy[tail.id] = true
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) { api().tailAction(tail.id, action) }
+            tailBusy.remove(tail.id)
+            when (r) {
+                is ApiResult.Ok -> {
+                    replaceTail(r.value)
+                    val text = ctx.getString(
+                        when (action) {
+                            TailAction.ACCEPT -> R.string.tail_done_accept
+                            TailAction.DISMISS -> R.string.tail_done_dismiss
+                            TailAction.DELEGATE -> R.string.tail_done_delegate
+                            TailAction.DONE -> R.string.tail_done_done
+                            TailAction.REOPEN -> R.string.tail_done_reopen
+                            TailAction.FLIP -> R.string.tail_done_flip
+                        },
+                    )
+                    // Отменить можно «сделано» и «не задача»: вернуть в работу. Вернуть
+                    // в «Новые» контракт не умеет — reopen даёт «open».
+                    if (action == TailAction.DONE || action == TailAction.DISMISS) {
+                        tailUndo = TailUndo(tail, text)
+                    } else {
+                        message = text
+                    }
+                    loadTails()
+                }
+                // С4: строка остаётся на прежней стороне — список не трогаем, действие можно повторить.
+                is ApiResult.Fail -> message = if (action == TailAction.FLIP && r.reason == FailReason.OFFLINE) {
+                    ctx.getString(R.string.tail_flip_offline)
+                } else {
+                    ctx.getString(R.string.tail_action_failed, r.text())
+                }
+            }
+        }
+    }
+
+    // ---- «Напомнить сегодня» (Н1) ----
+
+    /** Кнопка в карточке хвоста: нет напоминания — выбрать время, есть — отменить. */
+    fun toggleReminder(t: Tail) {
+        if (reminders.containsKey(t.id)) {
+            TailReminder.cancel(ctx, t.id)
+            reminders = Reminders.active(prefs.reminders, System.currentTimeMillis())
+            message = ctx.getString(R.string.reminder_cancelled)
+        } else {
+            remindPickFor = t
+        }
+    }
+
+    fun closeReminderPick() {
+        remindPickFor = null
+    }
+
+    fun setReminder(t: Tail, hour: Int, minute: Int) {
+        remindPickFor = null
+        val now = System.currentTimeMillis()
+        val at = Reminders.todayAt(now, hour, minute, ZoneId.systemDefault())
+        if (at == null) {
+            message = ctx.getString(R.string.reminder_past)
+            return
+        }
+        TailReminder.schedule(ctx, t.id, at)
+        reminders = Reminders.active(prefs.reminders, now)
+        message = if (Keepalive.canPostNotifications(ctx)) {
+            ctx.getString(R.string.reminder_set, hm(at))
+        } else {
+            ctx.getString(R.string.reminder_no_notifications)
+        }
+    }
+
+    // ---- звонки с телефона в «Дне» ----
+
+    /**
+     * Перечитать найденные звонки за выбранный день и спросить ПК о доставленных.
+     * Итог, который уже не изменится (`analysed`, `empty`), повторно не спрашиваем.
+     */
+    fun refreshPhoneCalls(restart: Boolean = false) {
+        if (restart) phoneCallsJob?.cancel() else if (phoneCallsJob?.isActive == true) return
+        val target = date
+        if (phoneCallsDate != target) phoneCalls = emptyList()
+        phoneCallsJob = viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                val journal = CallsSync.journal(ctx)
+                CallsSync.ledger(ctx).onDay(target, ZoneId.systemDefault()).map {
+                    PhoneCall(it, journal.entry(it.callId)?.status == CallJournal.SENT)
+                }
+            }
+            if (target != date) return@launch
+            phoneCalls = list
+            phoneCallsDate = target
+            for (c in list) {
+                if (!c.delivered) continue
+                val known = (callRemote[c.entry.callId] as? CallRemote.Known)?.state?.status
+                if (known == "analysed" || known == "empty") continue
+                fetchCallState(c.entry.callId)
+            }
+        }
+    }
+
+    private suspend fun fetchCallState(id: String) {
+        val r = withContext(Dispatchers.IO) { api().callState(id) }
+        callRemote[id] = when (r) {
+            is ApiResult.Ok -> CallRemote.Known(r.value)
+            is ApiResult.Fail -> when (r.reason) {
+                FailReason.NOT_FOUND -> CallRemote.Missing
+                FailReason.OFFLINE -> CallRemote.Offline
+                // 401, 5xx, странный ответ — остаёмся при прежнем знании.
+                else -> callRemote[id] ?: CallRemote.Unknown
+            }
+        }
+        // Разбор пошёл или закончился — прежний отказ больше не к месту.
+        if (r is ApiResult.Ok && r.value.status in setOf("processing", "analysed", "empty")) callNotice.remove(id)
+    }
+
+    /** «Разобрать звонок сейчас» / «Повторить разбор». */
+    fun processCall(id: String) {
+        if (callBusy[id] == true) return
+        callBusy[id] = true
+        callNotice.remove(id)
+        viewModelScope.launch {
+            when (val r = withContext(Dispatchers.IO) { api().processCall(id) }) {
+                is ApiResult.Ok -> if (r.value.started) {
+                    // Ядро могло ещё не перевести звонок в processing — показываем ход сразу, опрос поправит.
+                    (callRemote[id] as? CallRemote.Known)?.let {
+                        callRemote[id] = CallRemote.Known(it.state.copy(status = "processing", canProcess = false, error = null))
+                    }
+                } else {
+                    // D3: отказ — сам не стартует, кнопка остаётся для повтора.
+                    callNotice[id] = callRefusalText(r.value.reason, r.value.message)
+                    fetchCallState(id)
+                }
+                is ApiResult.Fail -> {
+                    callNotice[id] = when (r.reason) {
+                        FailReason.OFFLINE -> ctx.getString(R.string.pc_link_lost)
+                        FailReason.NOT_FOUND -> ctx.getString(R.string.call_old_core)
+                        else -> ctx.getString(R.string.call_start_failed, r.text())
+                    }
+                    fetchCallState(id)
+                }
+            }
+            callBusy.remove(id)
+        }
+    }
+
+    /** Причина отказа → текст на языке телефона; незнакомая — текст ядра как есть. */
+    fun callRefusalText(reason: String?, coreMessage: String?): String = when (reason) {
+        "gpu_busy" -> ctx.getString(R.string.call_why_gpu)
+        "already_running" -> ctx.getString(R.string.call_why_running)
+        "stop_file" -> ctx.getString(R.string.batch_why_paused)
+        "not_ready" -> coreMessage ?: ctx.getString(R.string.call_why_not_ready)
+        else -> coreMessage ?: ctx.getString(R.string.call_why_other)
+    }
+
+    fun undoTail() {
+        val u = tailUndo ?: return
+        tailUndo = null
+        tailAction(u.before, TailAction.REOPEN)
+    }
+
+    fun tailUndoShown() {
+        tailUndo = null
+    }
+
+    private fun replaceTail(t: Tail) {
+        val list = tails.value ?: return
+        tails = tails.copy(value = list.copy(items = list.items.map { if (it.id == t.id) t else it }))
+    }
+
+    /** «Перезвонить» — по журналу вызовов на телефоне. */
+    fun loadCallbacks() {
+        viewModelScope.launch {
+            val allowed = CallsSync.canReadCallLog(ctx)
+            callLogAllowed = allowed
+            if (!allowed) {
+                callbackList = emptyList()
+                return@launch
+            }
+            callbackList = withContext(Dispatchers.IO) {
+                val now = System.currentTimeMillis()
+                callbacks(CallsSync.readCallLog(ctx, now - CALLBACK_WINDOW_MS - 24 * 3_600_000L), now, prefs.hiddenCallbacks)
+            }
+        }
+    }
+
+    fun hideCallback(cb: Callback) {
+        // Ключи пропущенных старше окна в 7 дней больше не нужны.
+        prefs.hiddenCallbacks = pruneHidden(prefs.hiddenCallbacks, System.currentTimeMillis()) + cb.hideKey
+        callbackList = callbackList - cb
+    }
+
+    // ---- звонки ----
+
+    private fun readCallsStats() =
+        CallsStats(prefs.callsSent, prefs.callsWaiting, prefs.callsErrors, prefs.callsCheckedAt)
+
+    /** Счётчики пишет и служба — перечитать, когда открыли настройки. */
+    fun refreshCallsStats() {
+        callsStats = readCallsStats()
+    }
+
+    /** Разрешения получены (или нет) — включить функцию. */
+    fun enableCalls(granted: Boolean) {
+        if (!granted) return
+        prefs.callsEnabledAt = System.currentTimeMillis()
+        prefs.callsEnabled = true
+        callsEnabled = true
+        syncCalls()
+        loadCallbacks()
+    }
+
+    fun disableCalls() {
+        prefs.callsEnabled = false
+        callsEnabled = false
+    }
+
+    fun chooseCallsRange(range: Int) {
+        prefs.callsRange = range
+        callsRange = range
+        syncCalls()
+    }
+
+    fun editCallsFolder(folder: String) {
+        prefs.callsFolder = folder.trim()
+        callsFolder = folder
+    }
+
+    fun syncCalls() {
+        if (!prefs.callsEnabled || callsSyncing) return
+        callsSyncing = true
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CallsSync.runOnce(ctx) }
+            callsStats = readCallsStats()
+            callsSyncing = false
+        }
+    }
+
     // ---- поиск ----
 
     fun runSearch() {
@@ -337,8 +863,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- настройки ----
 
-    fun saveConnection(url: String, uid: String, token: String) {
+    fun saveConnection(url: String, remoteUrl: String, uid: String, token: String) {
         prefs.coreUrl = url.trim().ifEmpty { Prefs.DEFAULT_URL }
+        prefs.coreUrlRemote = remoteUrl.trim()
         prefs.uid = uid.trim().ifEmpty { Prefs.DEFAULT_UID }
         prefs.apiToken = token.trim()
         dayCache.clear()

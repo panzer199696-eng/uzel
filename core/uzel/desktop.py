@@ -26,6 +26,12 @@ log = logging.getLogger(__name__)
 
 # Как часто трей перечитывает /ui/api/status (ТЗ: «раз в несколько секунд»).
 TRAY_REFRESH_S = 3.0
+# Код возврата «ядро не поднялось»: в отличие от занятого порта, лечится повтором.
+NOT_READY = 2
+START_ATTEMPTS = 3
+RETRY_PAUSE_S = 5.0
+# Журнал приложения больше этого размера при старте уходит в app.log.1.
+LOG_ROTATE_BYTES = 5 * 1024 * 1024
 
 
 @dataclass
@@ -36,6 +42,8 @@ class AppOptions:
     tray: bool = True
     hidden: bool = False  # окно создать скрытым: старт сразу в трей (автозагрузка)
     autoclose_s: float | None = None  # для проверок: закрыть окно через N секунд
+    # Ядро само ведёт приём и ночную расшифровку. В тестах — False.
+    services: bool = False
 
 
 def tray_tooltip(status: dict) -> str:
@@ -66,19 +74,40 @@ _TRAY_COLORS = {
 def tray_image(state: bool | str):
     """Иконка трея 64×64: зелёный — пишем, жёлтый — кулона нет, красный — выключено.
 
-    ``state`` — строка из ``tray_extras.tray_state`` или, по-старому, bool
-    «запись выключена». Рисуется кодом: файлов с картинками не заводим.
+    Рисуется в 256×256 со сглаживанием LANCZOS: скруглённый приборный корпус,
+    белое трёхлепестковое кольцо узла вокруг центра и центральное ядро цвета
+    состояния (пиксель (32, 32) сохраняет точный цвет ``_TRAY_COLORS``).
     """
+    import math
     from PIL import Image, ImageDraw
 
     if isinstance(state, bool):
         state = "muted" if state else "ok"
-    size = 64
-    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
+    scale = 4
+    hi = 64 * scale
+    canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
     fill = _TRAY_COLORS.get(state, _TRAY_COLORS["ok"])
-    draw.ellipse((4, 4, size - 5, size - 5), fill=fill)
-    draw.ellipse((14, 14, size - 15, size - 15), outline=(255, 255, 255, 170), width=3)
+    pad = 12
+    draw.rounded_rectangle((pad, pad, hi - pad - 1, hi - pad - 1), radius=58, fill=fill)
+    draw.rounded_rectangle(
+        (pad + 4, pad + 4, hi - pad - 5, hi - pad - 5),
+        radius=54,
+        outline=(255, 255, 255, 55),
+        width=4,
+    )
+    # Трёхлепестковый контур узла в кольце [56..92] px от центра — центр (128, 128) чистый.
+    cx = cy = hi / 2.0
+    pts = []
+    steps = 120
+    for i in range(steps + 1):
+        a = 2.0 * math.pi * i / steps
+        r = 72.0 + 13.0 * math.cos(3.0 * a)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    draw.line(pts, fill=(255, 255, 255, 230), width=13, joint="curve")
+    image = canvas.resize((64, 64), Image.Resampling.LANCZOS)
+    # Гарантируем точный цвет состояния в центральной точке (контракт тестов).
+    image.putpixel((32, 32), fill)
     return image
 
 
@@ -160,10 +189,13 @@ class CoreServer:
 
         self._server = uvicorn.Server(
             uvicorn.Config(
-                create_app(self._settings),
+                create_app(self._settings, services=self._options.services),
                 host=host,
                 port=port,
                 log_level=self._settings.log_level.lower(),
+                # Журнал доступа выключен: телефон шлёт токен параметром
+                # запроса, и каждая строка доступа клала его в app.log.
+                access_log=False,
             )
         )
         self._thread = threading.Thread(
@@ -180,7 +212,7 @@ class CoreServer:
                 self._port = sock.getsockname()[1]
                 return
 
-    def wait_ready(self, timeout_s: float = 20.0) -> bool:
+    def wait_ready(self, timeout_s: float = 45.0) -> bool:
         """Опрашивает ``GET /health``, пока ядро не ответит. False — не дождались."""
         import time
 
@@ -191,7 +223,7 @@ class CoreServer:
             if self._server is not None and self._server.started:
                 self._resolve_port()
                 try:
-                    response = httpx.get(f"{self.url}/health", timeout=2.0)
+                    response = httpx.get(f"{self.url}/health", timeout=2.0, trust_env=False)
                     if response.status_code == 200:
                         return True
                 # Не OSError: httpx.ConnectError наследуется от HTTPError,
@@ -223,7 +255,7 @@ class TrayController:
         settings: Settings | None = None,
     ):
         from .tray_extras import (
-            BatchRun,
+            BatchNotice,
             BatteryAlerts,
             BridgeProcess,
             ReconnectNotice,
@@ -249,14 +281,14 @@ class TrayController:
             self._logs / "bridge-pc.log",
             address=self._state.get("bridge_address"),
         )
-        self.batch = BatchRun(self._logs / "batch.log")
+        self._batch_notice = BatchNotice()
         self._battery = BatteryAlerts()
         self._reconnect = ReconnectNotice()
 
     def start(self) -> None:
         import pystray
 
-        from .tray_extras import device_line
+        from .tray_extras import batch_line, batch_running, device_line
 
         Item = pystray.MenuItem
         def label(key: str):
@@ -276,13 +308,9 @@ class TrayController:
                     checked=lambda _i: self.bridge.alive,
                 ),
                 Item(
-                    lambda _i: (
-                        t("tray.batch_running")
-                        if self.batch.running
-                        else t("tray.batch_start")
-                    ),
+                    lambda _i: batch_line(self._status),
                     self._run_batch,
-                    enabled=lambda _i: not self.batch.running,
+                    enabled=lambda _i: not batch_running(self._status),
                 ),
                 pystray.Menu.SEPARATOR,
                 Item(label("tray.mute"), self._mute),
@@ -318,13 +346,26 @@ class TrayController:
         self._refresh_menu(force=True)
 
     def _run_batch(self, *_args) -> None:
-        def done(summary: str) -> None:
-            self._notify(summary)
-            self._refresh_menu(force=True)
+        """«Расшифровать сейчас» — тот же запрос, что шлёт кнопка в окне:
+        прогон один на всё приложение, состояние держит ядро."""
+        import httpx
 
-        if self.batch.start(done):
+        try:
+            answer = httpx.post(
+                f"{self._server.url}/ui/api/batch/start", timeout=10.0, trust_env=False
+            ).json()
+        except Exception:
+            log.warning("не достучался до ядра: запуск расшифровки")
+            self._notify(t("tray.notify.batch_no_core"))
+            return
+        if answer.get("started"):
             self._notify(t("tray.notify.batch_started"))
-            self._refresh_menu(force=True)
+        else:
+            reason = answer.get("reason") or "spawn_failed"
+            self._notify(t(f"ui.batch.refused.{reason}"))
+        if isinstance(answer.get("batch"), dict):
+            self._status = {**self._status, "batch": answer["batch"]}
+        self._refresh_menu(force=True)
 
     def _open_report(self, *_args) -> None:
         from datetime import date
@@ -356,13 +397,13 @@ class TrayController:
     def _refresh_menu(self, *, force: bool = False) -> None:
         """Перерисовать меню, только если поменялось видимое: на Windows
         update_menu() пересобирает его целиком."""
-        from .tray_extras import device_line
+        from .tray_extras import batch_line, device_line
 
         # Язык в ключе: смена языка в окне перерисовывает меню.
         key = (
             device_line(self._status),
             self.bridge.alive,
-            self.batch.running,
+            batch_line(self._status),
             t("tray.open"),
         )
         if not force and key == self._last_menu_key:
@@ -388,7 +429,7 @@ class TrayController:
         import httpx
 
         try:
-            httpx.post(f"{self._server.url}{path}", timeout=5.0)
+            httpx.post(f"{self._server.url}{path}", timeout=5.0, trust_env=False)
         except Exception:
             # Ядро недоступно — трей не падает. Именно Exception: ошибки
             # httpx не наследуются от OSError, и пункт меню уронил бы трей.
@@ -410,7 +451,9 @@ class TrayController:
 
         while not self._stop.wait(TRAY_REFRESH_S):
             try:
-                response = httpx.get(f"{self._server.url}/ui/api/status", timeout=3.0)
+                response = httpx.get(
+                    f"{self._server.url}/ui/api/status", timeout=3.0, trust_env=False
+                )
                 status = response.json()
             except Exception:
                 continue  # ядро ещё не отвечает — попробуем в следующий такт
@@ -428,6 +471,7 @@ class TrayController:
             self._battery.observe(device_info(status).get("battery_percent")),
             self._reconnect.observe(status),
             self._watch_bridge(status, now),
+            self._batch_notice.observe(status),
         ):
             if message:
                 self._notify(message)
@@ -497,7 +541,7 @@ def run_app(settings: Settings, options: AppOptions | None = None) -> int:
     if not server.wait_ready():
         print(t("tray.core_not_ready"))
         server.stop()
-        return 1
+        return NOT_READY
 
     stop = threading.Event()
 
@@ -508,8 +552,8 @@ def run_app(settings: Settings, options: AppOptions | None = None) -> int:
         window = webview.create_window(
             t("tray.title"),
             f"{server.url}/ui",
-            width=1100,
-            height=760,
+            width=1180,
+            height=800,
             hidden=options.hidden and options.tray,  # без трея скрытое окно не открыть
         )
 
@@ -568,6 +612,12 @@ def _ensure_streams(log_path: Path) -> None:
     if sys.stdout is not None and sys.stderr is not None:
         return
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Один старый файл про запас: журнал не растёт без конца.
+        if log_path.exists() and log_path.stat().st_size > LOG_ROTATE_BYTES:
+            log_path.replace(log_path.with_name(log_path.name + ".1"))
+    except OSError:
+        pass  # журнал держит другой процесс — пишем в тот же файл дальше
     stream = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
     if sys.stdout is None:
         sys.stdout = stream
@@ -611,11 +661,47 @@ def main(argv: list[str] | None = None) -> int:
         tray=not args.no_tray,
         hidden=args.hidden,
         autoclose_s=args.autoclose,
+        services=True,
     )
     try:
-        return run_app(settings, options)
+        code = run_with_retries(lambda: run_app(settings, options))
     except KeyboardInterrupt:
         return 0
+    if code != 0 and args.hidden:
+        # Автозапуск без окна и консоли: молчаливая смерть означала бы «запись
+        # не идёт, и никто не знает» (так было 10.11.2026). Говорим вслух.
+        _alert(t("tray.start_failed", log=settings.data_dir / "logs" / "app.log"))
+    return code
+
+
+def run_with_retries(start, *, attempts: int = START_ATTEMPTS, pause_s: float = RETRY_PAUSE_S) -> int:
+    """Повторяет запуск, пока ядро «не поднялось»; другие исходы — сразу наружу."""
+    import time
+
+    code = NOT_READY
+    for attempt in range(1, attempts + 1):
+        code = start()
+        if code != NOT_READY:
+            return code
+        log.warning("ядро не поднялось, попытка %d из %d", attempt, attempts)
+        if attempt < attempts:
+            time.sleep(pause_s)
+    return code
+
+
+def _alert(text: str) -> None:
+    """Окно с сообщением об ошибке запуска (Windows). В тестах не вызывается."""
+    import sys
+
+    log.error(text)
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, text, t("tray.title"), 0x10 | 0x40000)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

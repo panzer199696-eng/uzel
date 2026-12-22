@@ -500,7 +500,7 @@ def test_migration_adds_external_id_columns(settings):
         conn.close()
 
     with Storage(path) as reopened:
-        assert reopened.schema_version == 4
+        assert reopened.schema_version == 5
         row = reopened.get_utterance(old)
         assert row is not None and row.text == "старая реплика"  # реплики целы
         assert row.external_id is None
