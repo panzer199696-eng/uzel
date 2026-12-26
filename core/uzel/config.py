@@ -79,6 +79,8 @@ class Settings(BaseSettings):
     # из того же прогона (stt/language.py): на 1–3 с whisper путает языки.
     # До 27.10.2026 умолчание было "ru"; прежнее поведение — UZEL_STT_LANGUAGE=ru.
     stt_language: str = "auto"
+    # Вырезать слова-паразиты («嗯», «呃», «um») из расшифровки (postprocess.py).
+    stt_strip_fillers: bool = True
 
     groq_api_key: str | None = None
     groq_model: str = "whisper-large-v3"

@@ -107,3 +107,44 @@ def test_stop_lists_by_language_cover_ru_and_en():
     assert set(lists["ru"][0]) == set(STOP_PHRASES)
     assert "thank you for watching" in lists["en"][0]
     assert "subtitles by" in lists["en"][1]
+
+
+# ---- слова-паразиты (strip_fillers) ----
+
+def test_filler_only_clause_is_dropped():
+    from uzel.stt.postprocess import strip_fillers
+
+    assert strip_fillers("嗯，我们今天开始。") == "我们今天开始。"
+    assert strip_fillers("呃…") == ""
+    assert strip_fillers("嗯嗯") == ""
+
+
+def test_leading_filler_run_is_cut_from_clause():
+    from uzel.stt.postprocess import strip_fillers
+
+    assert strip_fillers("嗯我们今天发货吗") == "我们今天发货吗"
+    assert strip_fillers("啊，好的。") == "好的。"
+
+
+def test_real_speech_is_not_mangled():
+    from uzel.stt.postprocess import strip_fillers
+
+    # «好啊» — это речь, а не паразит: резать нельзя
+    assert strip_fillers("好啊") == "好啊"
+    assert strip_fillers("那我们开始") == "那我们开始"
+    text = "这个价格我不同意"
+    assert strip_fillers(text) == text
+
+
+def test_latin_fillers_removed_as_words():
+    from uzel.stt.postprocess import strip_fillers
+
+    assert strip_fillers("um, so we ship tomorrow") == "so we ship tomorrow"
+    assert strip_fillers("I um think so") == "I think so"
+
+
+def test_punctuation_not_duplicated_after_cut():
+    from uzel.stt.postprocess import strip_fillers
+
+    out = strip_fillers("首先，嗯，然后我们看第二步。")
+    assert out == "首先，然后我们看第二步。"

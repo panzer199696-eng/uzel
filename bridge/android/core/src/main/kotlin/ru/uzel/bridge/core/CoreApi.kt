@@ -200,6 +200,9 @@ class CoreApi(
 
     fun privacy(): ApiResult<PrivacyState> = get("/privacy").map(::parsePrivacy)
 
+    /** Даты (ISO) с записями — для календаря: дни без них серые. */
+    fun days(): ApiResult<List<String>> = get("/ui/api/days").map(::parseDays)
+
     /** Заглушить запись на [minutes] минут. */
     fun mute(minutes: Int): ApiResult<PrivacyState> =
         post("/privacy/mute?minutes=$minutes").map(::parsePrivacy)
@@ -486,4 +489,9 @@ fun parseBatchStop(body: String): BatchStopResult {
         stopped = o.optBoolean("stopped", false),
         batch = o.optJSONObject("batch")?.let(::parseBatch),
     )
+}
+
+fun parseDays(body: String): List<String> {
+    val arr = JSONObject(body).optJSONArray("days") ?: return emptyList()
+    return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
 }

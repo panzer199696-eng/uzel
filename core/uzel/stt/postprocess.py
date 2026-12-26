@@ -48,6 +48,50 @@ _TAIL_LIMIT = 40  # хвост после префикса — имя автор
 _NO_WORD = re.compile(r"[^\w\s]+", re.UNICODE)
 _SPACES = re.compile(r"\s+")
 
+# Слова-паразиты: китайские односложные («嗯», «呃», «额», «哦», «噢», «哎»,
+# «唉», «唔») и латинские (um/uh/erm/hmm) отдельными словами.
+_FILLER_CHARS = frozenset("嗯呃额哦噢哎唉唔啊")
+_LATIN_FILLER_RE = re.compile(r"\b(?:um+|uh+|erm+|hmm+|mm+)\b", re.IGNORECASE)
+_LEAD_PUNCT_RE = re.compile(r"^[，。！？、；：,.!?;:…\s]+")
+
+
+def strip_fillers(text: str) -> str:
+    """Убирает слова-паразиты («嗯», «呃», «um») из расшифровки.
+
+    Режем только там, где это не съедает смысл: целая пауза из одних
+    паразитов («嗯，», «呃…») выбрасывается вместе со своим разделителем,
+    а ведущая серия паразитов в начале фразы — отрезается, если после неё
+    остаётся текст. «О'кей» и «好啊» остаются как есть.
+    """
+    if not text:
+        return text
+    parts = re.split(r"([，。！？、；：,.!?;:…\s]+)", text)
+    kept: list[str] = []
+    for i in range(0, len(parts), 2):
+        clause = parts[i]
+        delim = parts[i + 1] if i + 1 < len(parts) else ""
+        core = clause.strip()
+        if not core:
+            continue
+        if all(ch in _FILLER_CHARS for ch in core):
+            continue
+        j = 0
+        while j < len(core) - 1 and core[j] in _FILLER_CHARS:
+            j += 1
+        if j:
+            core = core[j:].strip()
+            if not core:
+                continue
+        core = _LATIN_FILLER_RE.sub(" ", core)
+        core = _SPACES.sub(" ", core).strip()
+        if not core:
+            continue
+        kept.append(core + delim)
+    out = "".join(kept).strip()
+    out = re.sub(r"([，。！？、；：,.!?;:])\1+", r"\1", out)
+    out = _LEAD_PUNCT_RE.sub("", out)
+    return out.strip()
+
 
 def normalise(text: str) -> str:
     """Приводит текст к виду, по которому ищутся стоп-фразы.

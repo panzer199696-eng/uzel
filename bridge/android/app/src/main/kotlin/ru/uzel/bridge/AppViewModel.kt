@@ -146,6 +146,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var day by mutableStateOf(Loadable<DayFeed>())
         private set
 
+    /** Даты (ISO) с записями — календарь по ним гасит пустые дни. */
+    var daysWithData by mutableStateOf<Set<String>>(emptySet())
+        private set
+
     // ---- разговор ----
     var openedId by mutableStateOf<Long?>(null)
         private set
@@ -361,6 +365,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 is ApiResult.Fail -> if (r.code == 401) message = r.text()
             }
+            when (val d = withContext(Dispatchers.IO) { api().days() }) {
+                is ApiResult.Ok -> daysWithData = d.value.toSet()
+                is ApiResult.Fail -> Unit
+            }
         }
     }
 
@@ -452,6 +460,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun goToday() {
         date = LocalDate.now()
+        loadDay()
+    }
+
+    /** Выбран день в календаре (Day screen → тап по дате). */
+    fun pickDate(target: LocalDate) {
+        if (target.isAfter(LocalDate.now()) || target == date) return
+        date = target
         loadDay()
     }
 

@@ -660,6 +660,17 @@ class Storage:
             (start, end),
         ).fetchall()
 
+    def days_with_data(self) -> list[str]:
+        """Даты (ISO, локальное время) с расшифрованными репликами.
+
+        Нужно календарю в приложении: дни без записей там не нажимаются.
+        """
+        rows = self._conn.execute(
+            "SELECT DISTINCT date(started_at, 'unixepoch', 'localtime') AS d"
+            " FROM utterances WHERE started_at IS NOT NULL ORDER BY d"
+        ).fetchall()
+        return [str(row["d"]) for row in rows if row["d"]]
+
     def get_conversation(self, conversation_id: int) -> sqlite3.Row | None:
         """Разговор по id — для ``uzel show`` и перевыгрузки суток."""
         return self._conn.execute(

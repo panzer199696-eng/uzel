@@ -362,6 +362,21 @@ def build_router(settings: Settings) -> APIRouter:
         with Storage(settings.db_path) as storage:
             return compose(storage, settings, today=day, pulse=request.app.state.pulse)
 
+    # ---------- даты с записями (календарь в приложении) ----------
+
+    @router.get("/days")
+    async def ui_days() -> dict:
+        """Список ISO-дат, в которые есть хоть одна расшифрованная реплика.
+
+        Приложение по нему серым помечает дни без записей.
+        """
+        try:
+            with Storage(settings.db_path) as storage:
+                return {"days": storage.days_with_data()}
+        except Exception as exc:
+            log.warning("список дней не собрался: %s", exc)
+            return {"days": [], "error": str(exc)}
+
     # ---------- разговор целиком ----------
 
     @router.get("/conversation/{conversation_id}")
