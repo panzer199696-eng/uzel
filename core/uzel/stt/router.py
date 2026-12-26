@@ -28,7 +28,7 @@ from .base import (
     TranscriptionError,
     TranscriptionResult,
 )
-from .postprocess import strip_hallucination
+from .postprocess import strip_fillers, strip_hallucination
 
 log = logging.getLogger(__name__)
 
@@ -37,13 +37,18 @@ class STTRouter:
     """Пробует бэкенды по порядку, пока один не справится."""
 
     def __init__(
-        self, backends: Sequence[STTBackend], *, failure_streak: int = 3
+        self,
+        backends: Sequence[STTBackend],
+        *,
+        failure_streak: int = 3,
+        strip_fillers: bool = False,
     ) -> None:
         if not backends:
             raise ValueError("роутеру нужен хотя бы один бэкенд")
         self._backends = list(backends)
         self._failure_streak = failure_streak
         self._failures = 0
+        self._strip_fillers = strip_fillers
 
     @property
     def backends(self) -> list[STTBackend]:
@@ -154,23 +159,27 @@ class STTRouter:
                 )
         raise AllBackendsFailed("; ".join(failures) or "нет доступных бэкендов")
 
-    @staticmethod
     def _strip_hallucination(
-        result: TranscriptionResult, backend_name: str
+        self, result: TranscriptionResult, backend_name: str
     ) -> TranscriptionResult:
         """Вырезает субтитровые галлюцинации после любого бэкенда.
 
         Обнуление текста — не отказ бэкенда: счётчик предохранителя не растёт.
         """
         text, reason = strip_hallucination(result.text)
-        if reason is None:
-            return result
-        log.info(
-            "галлюцинация «%s» вырезана (бэкенд %s)", reason, backend_name
-        )
-        return replace(
-            result, text="", raw={**result.raw, "hallucination": reason}
-        )
+        if reason is not None:
+            log.info(
+                "галлюцинация «%s» вырезана (бэкенд %s)", reason, backend_name
+            )
+            return replace(
+                result, text="", raw={**result.raw, "hallucination": reason}
+            )
+        if self._strip_fillers:
+            cleaned = strip_fillers(text)
+            if cleaned != text:
+                log.info("слова-паразиты вырезаны (бэкенд %s)", backend_name)
+                return replace(result, text=cleaned)
+        return result
 
 
 def build_router(settings) -> STTRouter:
@@ -209,4 +218,8 @@ def build_router(settings) -> STTRouter:
             if installed(settings.local_model_dir):
                 instance = HybridSTT(settings.local_model_dir, instance)
         backends.append(instance)
-    return STTRouter(backends, failure_streak=settings.local_failure_streak)
+    return STTRouter(
+        backends,
+        failure_streak=settings.local_failure_streak,
+        strip_fillers=settings.stt_strip_fillers,
+    )

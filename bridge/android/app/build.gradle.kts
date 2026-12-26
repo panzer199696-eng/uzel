@@ -1,3 +1,5 @@
+import java.util.Properties
+
 // Модуль :app — то, что без телефона не проверить: BLE, служба
 // переднего плана, экран на Compose (Material 3 Expressive).
 plugins {
@@ -38,6 +40,30 @@ android {
         // телефоне, — обновление поверх сохраняет адрес, токен и спул.
         release {
             isMinifyEnabled = false
+        }
+    }
+
+    signingConfigs {
+        // Постоянный ключ (вне репозитория): одна подпись с любой машины,
+        // поэтому apk ставятся поверх друг друга без удаления (adb install -r).
+        val propsFile = rootProject.file("../../../keystore/keystore.properties")
+        if (propsFile.exists()) {
+            val props = Properties().apply { propsFile.inputStream().use { load(it) } }
+            create("uzel") {
+                storeFile = file(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            signingConfigs.findByName("uzel")?.let { signingConfig = it }
+        }
+        getByName("release") {
+            signingConfigs.findByName("uzel")?.let { signingConfig = it }
         }
     }
 

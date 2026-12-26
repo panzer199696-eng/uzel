@@ -35,6 +35,16 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.SelectableDates
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.clip
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -64,6 +74,8 @@ import ru.uzel.bridge.core.FactItem
 import ru.uzel.bridge.core.TaskItem
 import ru.uzel.bridge.core.callCardView
 import java.time.LocalDate
+import java.time.Instant
+import java.time.ZoneOffset
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -240,6 +252,7 @@ private fun clock(seconds: Long): String = "%d:%02d".format(java.util.Locale.ROO
 private fun DateBar(vm: AppViewModel) {
     val today = vm.date == LocalDate.now()
     val scheme = MaterialTheme.colorScheme
+    var pickerOpen by remember { mutableStateOf(false) }
     Surface(
         shape = InstrumentRadius,
         color = scheme.surfaceContainer,
@@ -257,7 +270,11 @@ private fun DateBar(vm: AppViewModel) {
                 dayTitle(LocalContext.current.resources, vm.date),
                 style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { pickerOpen = true }
+                    .padding(horizontal = 12.dp),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -265,6 +282,43 @@ private fun DateBar(vm: AppViewModel) {
             FilledTonalIconButton(onClick = { vm.shiftDay(1) }, enabled = !today) {
                 Icon(Icons.Rounded.ChevronRight, stringResource(R.string.next_day))
             }
+        }
+    }
+    if (pickerOpen) {
+        val now = LocalDate.now()
+        val initialMillis = vm.date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+        val state = rememberDatePickerState(
+            initialSelectedDateMillis = initialMillis,
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean {
+                    val d = Instant.ofEpochMilli(utcTimeMillis).atZone(ZoneOffset.UTC).toLocalDate()
+                    // Только дни, где есть записи — пустые в календаре серые и не нажимаются.
+                    return !d.isAfter(now) && vm.daysWithData.contains(d.toString())
+                }
+
+                override fun isSelectableYear(year: Int): Boolean = year <= now.year
+            },
+        )
+        // Тап по дате сразу переключает день и закрывает календарь, без «Готово».
+        LaunchedEffect(state.selectedDateMillis) {
+            val ms = state.selectedDateMillis ?: return@LaunchedEffect
+            if (ms == initialMillis) return@LaunchedEffect
+            vm.pickDate(Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate())
+            pickerOpen = false
+        }
+        DatePickerDialog(
+            onDismissRequest = { pickerOpen = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.goToday()
+                    pickerOpen = false
+                }) { Text(stringResource(R.string.today)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pickerOpen = false }) { Text(stringResource(R.string.cancel)) }
+            },
+        ) {
+            DatePicker(state = state)
         }
     }
 }
