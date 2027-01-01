@@ -25,7 +25,6 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
             if (result.values.all { it }) {
                 vm.startBridge()
-                askBatteryOnce()
             } else {
                 Toast.makeText(this, R.string.status_no_permission, Toast.LENGTH_LONG).show()
             }
@@ -129,15 +128,9 @@ class MainActivity : ComponentActivity() {
         val missing = missingPermissions()
         if (missing.isEmpty()) {
             vm.startBridge()
-            askBatteryOnce()
         } else {
             permissionLauncher.launch(missing.toTypedArray())
         }
-    }
-
-    /** Без снятия ограничений батареи сторож не сможет поднять мост из фона. */
-    private fun askBatteryOnce() {
-        if (!Keepalive.ignoresBatteryOptimizations(this)) openSafely(Keepalive.batteryIntent(this))
     }
 
     private fun openSafely(intent: Intent) {

@@ -16,6 +16,13 @@ import java.net.URLDecoder
  * карточки, сигнал «есть новое». Ответы — в точности по ТЗ 16.11.2026.
  */
 class TailsApiTest {
+    @Test fun focusedTasksStayOutOfWidget() {
+        val data = parseTails("""{"items":[$tailJson]}""").items.first()
+        val mixed = listOf("personal", "review", "filtered", "new", "open", "delegated", "done", "dismissed").map { data.copy(status=it) }
+        assertEquals(listOf("new","open","delegated"), TailView.active(mixed).map { it.status })
+        assertEquals(listOf("new"), TailView.fresh(mixed).map { it.status })
+    }
+
 
     private val tailJson = """
         {"id": 501, "text": "скинуть смету до пятницы", "owner": "me", "person": "Имя Контакта",
@@ -148,6 +155,12 @@ class TailsApiTest {
         assertEquals(CardWatch.Step.Fetch(since = 100.0), CardWatch.step(100.0, 100.5))
         val page = parseCards(cardsJson)
         assertEquals(listOf(160L), CardWatch.notifiable(page.cards).map { it.conversationId })
+        val card = page.cards.first { it.tails.isNotEmpty() }
+        val tail = card.tails.first()
+        val separate = listOf("personal", "review", "filtered", "dismissed", "done").map { tail.copy(status = it) }
+        assertEquals(0, CardWatch.notifiable(listOf(card.copy(tails = separate))).size)
+        val mixed = card.copy(tails = separate + tail.copy(status = "new"))
+        assertEquals(listOf("new"), CardWatch.notifiable(listOf(mixed)).single().tails.map { it.status })
     }
 
     // ---- против настоящего HTTP-сервера из JDK ----

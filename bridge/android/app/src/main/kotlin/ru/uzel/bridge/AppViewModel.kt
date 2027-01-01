@@ -3,6 +3,8 @@ package ru.uzel.bridge
 import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -14,10 +16,15 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.uzel.bridge.core.ApiResult
+import ru.uzel.bridge.core.Pairing
+import ru.uzel.bridge.core.Uploader
+import ru.uzel.bridge.core.UploadRetry
 import ru.uzel.bridge.core.BatchState
 import ru.uzel.bridge.core.BridgeSnapshot
 import ru.uzel.bridge.core.CALLBACK_WINDOW_MS
 import ru.uzel.bridge.core.CallJournal
+import ru.uzel.bridge.core.CallScanSchedule
+import ru.uzel.bridge.core.normalCallFolder
 import ru.uzel.bridge.core.CallLedger
 import ru.uzel.bridge.core.CallRemote
 import ru.uzel.bridge.core.Callback
@@ -37,6 +44,8 @@ import ru.uzel.bridge.core.CoreClient
 import ru.uzel.bridge.core.CoreStatus
 import ru.uzel.bridge.core.WakeHealth
 import ru.uzel.bridge.core.DayFeed
+import ru.uzel.bridge.core.DayRequests
+import ru.uzel.bridge.core.RecentSpeech
 import ru.uzel.bridge.core.FailReason
 import ru.uzel.bridge.core.Note
 import ru.uzel.bridge.core.PrivacyState
@@ -50,7 +59,7 @@ import java.time.ZoneId
 enum class Tab { HOME, DAY, TAILS, NOTES, SEARCH }
 
 /** Разделы вкладки «Хвосты». */
-enum class TailSection { NEW, MINE, THEIRS, CALLBACKS }
+enum class TailSection { NEW, MINE, THEIRS, CALLBACKS, PERSONAL, REVIEW, FILTERED }
 
 /** Счётчики раздела «Звонки» в настройках: итог последнего прохода. */
 data class CallsStats(val sent: Int, val waiting: Int, val errors: Int, val checkedAt: Long)
@@ -70,8 +79,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
     val prefs = Prefs(app)
 
-    var tab by mutableStateOf(Tab.HOME)
-    var showSettings by mutableStateOf(false)
+    var configured by mutableStateOf(prefs.coreUrl.isNotBlank())
+        private set
+    val startTab get() = if (configured) Tab.DAY else Tab.NOTES
+    var tab by mutableStateOf(startTab)
+    var showSettings by mutableStateOf(!configured)
 
     // ---- мост ----
     var snapshot by mutableStateOf(BridgeSnapshot())
@@ -82,7 +94,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * экран считал свежесть снимка по времени последней перерисовки: служба
      * умерла, снимок перестал меняться, перерисовки нет — и «Слушаю» висело вечно.
      */
-    var nowMs by mutableStateOf(System.currentTimeMillis())
+    var nowMs by mutableLongStateOf(System.currentTimeMillis())
+        private set
+    var sendingSaved by mutableStateOf(false)
         private set
     var bridgeWanted by mutableStateOf(prefs.autoStart)
         private set
@@ -94,7 +108,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** Сколько минут мост молчал, когда это заметили. */
-    var wakeSilenceMin by mutableStateOf(0L)
+    var wakeSilenceMin by mutableLongStateOf(0L)
         private set
 
     /** Сторож хоть раз сам поднял мост из фона — автозапуск точно работает. */
@@ -107,7 +121,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun checkWakeHealth() {
-        val last = BridgeSnapshot.readFrom(Watchdog.snapshotFile(ctx)).writtenAt
+        val last = RecorderService.currentSnapshot?.writtenAt
+            ?: BridgeSnapshot.readFrom(Watchdog.snapshotFile(ctx)).writtenAt
         val now = System.currentTimeMillis()
         if (WakeHealth.blocked(
                 wanted = prefs.autoStart,
@@ -143,6 +158,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- день ----
     var date by mutableStateOf(LocalDate.now())
         private set
+    private val dayRequests = DayRequests(date)
+    var readingSpeech = false
     var day by mutableStateOf(Loadable<DayFeed>())
         private set
 
@@ -167,6 +184,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Звонки, по которым идёт запрос запуска, — кнопку гасим. */
     val callBusy = mutableStateMapOf<String, Boolean>()
     private var phoneCallsJob: Job? = null
+    private var followUpCalls: Job? = null
     private var phoneCallsDate: LocalDate? = null
 
     // ---- заметки ----
@@ -183,7 +201,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- хвосты ----
     var tails by mutableStateOf(Loadable<TailsList>())
         private set
-    var tailSection by mutableStateOf(TailSection.NEW)
+    var tailSection by mutableStateOf(TailSection.MINE)
 
     /** Звонок, на котором открыть «Хвосты» (касание карточки-уведомления). */
     var focusCallId by mutableStateOf<String?>(null)
@@ -213,7 +231,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- звонки ----
     var callsEnabled by mutableStateOf(prefs.callsEnabled)
         private set
-    var callsRange by mutableStateOf(prefs.callsRange)
+    var callsRange by mutableIntStateOf(prefs.callsRange)
         private set
     var callsFolder by mutableStateOf(prefs.callsFolder)
         private set
@@ -225,11 +243,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- живучесть ----
     var lastExit by mutableStateOf<LastExit?>(null)
         private set
-    private var exitAckedAt by mutableStateOf(prefs.exitAckedAt)
+    private var exitAckedAt by mutableLongStateOf(prefs.exitAckedAt)
 
     /** Красная карточка на главном: систему поймали на принудительной остановке моста. */
     val exitAlert: Boolean
-        get() = lastExit?.let { ExitDiagnosis.alert(it.kind, it.atMs, exitAckedAt, bridgeWanted) } == true
+        get() = lastExit?.let { ExitDiagnosis.alert(it.kind, it.atMs, exitAckedAt, bridgeWanted, prefs.enabledAtMs) } == true
 
     fun ackExit() {
         val at = lastExit?.atMs ?: return
@@ -238,7 +256,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---- настройки ----
-    var themeMode by mutableStateOf(prefs.themeMode)
+    var themeMode by mutableIntStateOf(prefs.themeMode)
         private set
     var dynamicColor by mutableStateOf(prefs.dynamicColor)
         private set
@@ -252,7 +270,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun route() = CoreRoute.shared(prefs.coreUrl, prefs.coreUrlRemote)
 
-    private fun api() = CoreApi(prefs.coreUrl, prefs.apiToken, route = route())
+    private fun api() = prefs.api()
 
     /** Ядро сейчас отвечает по запасному адресу — телефон вне домашней сети. */
     var coreViaRemote by mutableStateOf(false)
@@ -277,34 +295,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         checkWakeHealth()
         if (bridgeWanted) Watchdog.ensureRunning(ctx, "экран открыт")
         pollJob?.cancel()
-        pollJob = viewModelScope.launch {
-            var tick = 0
-            while (isActive) {
-                val read = withContext(Dispatchers.IO) {
-                    BridgeSnapshot.readFrom(Watchdog.snapshotFile(ctx))
-                }
-                // Службы в процессе нет — что бы ни было в файле, мост не работает.
-                snapshot = if (RecorderService.alive) read else read.copy(running = false, connected = false)
-                nowMs = System.currentTimeMillis()
-                pcAudio = PcAudio.line(prefs.pulse, prefs.lastReportOkAt, nowMs)
-                // Мост должен работать, а не работает — поднимаем сразу, не ждём будильника.
-                if (bridgeWanted && !RecorderService.alive && tick % 5 == 0) {
-                    Watchdog.ensureRunning(ctx, "экран открыт")
-                }
-                // Пока идёт расшифровка — ядро раз в 3 с (этап и прогресс), иначе раз в 10 с.
-                // Предыдущий опрос ещё висит (ядро не отвечает) — новый не плодим.
-                val every = if (coreStatus?.batch?.running == true) 3 else 10
-                if (tick % every == 0 && coreJob?.isActive != true) refreshCore()
-                // Карточки звонков в «Дне»: доставка — раз в 10 с, идущий разбор — раз в 4 с (контракт v2, п. 3).
-                if (tab == Tab.DAY) {
-                    val polling = phoneCalls.any { (callRemote[it.entry.callId] as? CallRemote.Known)?.state?.status == "processing" }
-                    if (tick % (if (polling) 4 else 10) == 0) refreshPhoneCalls()
-                }
-                tick++
-                delay(1_000)
-            }
-        }
-        if (day.value == null) loadDay()
+        if (!configured) return
+        val newDay = syncDay()
+        pollWhileVisible()
+        if (newDay || tab == Tab.DAY || day.value == null) loadDay()
         reminders = Reminders.active(prefs.reminders, System.currentTimeMillis())
         viewModelScope.launch {
             lastExit = withContext(Dispatchers.IO) { ExitInfo.last(ctx) }
@@ -317,19 +311,93 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun pollWhileVisible() {
+        RecorderService.screenOpen = true
+        pollJob = viewModelScope.launch {
+            var tick = 0
+            while (isActive) {
+                if (RecorderService.alive) {
+                    RecorderService.currentSnapshot?.let { snapshot = it }
+                } else {
+                    // После аварийного выхода последний снимок устарел. Берём реальную очередь.
+                    val count = withContext(Dispatchers.IO) {
+                        runCatching { RecorderService.audioQueue(ctx).count() }.getOrNull()
+                    }
+                    snapshot = snapshot.copy(running = false, connected = false, spooled = count ?: snapshot.spooled)
+                }
+                nowMs = System.currentTimeMillis()
+                pcAudio = PcAudio.line(prefs.pulse, prefs.lastReportOkAt, nowMs)
+                // Мост должен работать, а не работает — поднимаем сразу, не ждём будильника.
+                if (bridgeWanted && !RecorderService.alive && tick % 5 == 0) {
+                    Watchdog.ensureRunning(ctx, "экран открыт")
+                }
+                // Пока идёт расшифровка — ядро раз в 3 с (этап и прогресс), иначе раз в 10 с.
+                // Предыдущий опрос ещё висит (ядро не отвечает) — новый не плодим.
+                val every = if (coreStatus?.batch?.running == true) 3 else 10
+                if (tick > 0 && tick % 10 == 0 && syncDay()) loadDay()
+                if (tick % every == 0 && coreJob?.isActive != true) refreshCore()
+                // Карточки звонков в «Дне»: доставка — раз в 10 с, идущий разбор — раз в 4 с (контракт v2, п. 3).
+                if (tab == Tab.DAY && callsEnabled) {
+                    val polling = phoneCalls.any { (callRemote[it.entry.callId] as? CallRemote.Known)?.state?.status == "processing" }
+                    if (tick > 0 && tick % (if (polling) 4 else 30) == 0) refreshPhoneCalls()
+                }
+                tick++
+                delay(1_000)
+            }
+        }
+    }
+
     fun onPause() {
+        RecorderService.screenOpen = false
+        followUpCalls?.cancel()
         pollJob?.cancel()
     }
 
     // ---- мост ----
 
     fun startBridge() {
+        if (!configured) { showSettings = true; return }
         prefs.autoStart = true
         bridgeWanted = true
         try {
             RecorderService.start(ctx)
         } catch (e: Exception) {
+            prefs.autoStart = false
+            bridgeWanted = false
             message = ctx.getString(R.string.bridge_start_failed, e.message ?: "")
+        }
+    }
+
+    /** Явная досылка ранее записанного. Не запускает BLE, службу и автозапуск. */
+    fun sendSavedAudio() {
+        if (!configured || bridgeWanted || sendingSaved) return
+        sendingSaved = true
+        viewModelScope.launch {
+            try {
+                message = withContext(Dispatchers.IO) {
+                    val queue = RecorderService.audioQueue(ctx)
+                    val sender = Uploader(prefs.uploadClient(), queue)
+                    val retry = UploadRetry()
+                    do {
+                        val pass = sender.deliver(null, retry, android.os.SystemClock::elapsedRealtime) {
+                            isActive && !prefs.autoStart
+                        }
+                        if (pass.more) delay(100)
+                    } while (pass.more)
+                    when {
+                        queue.count() > 0 -> ctx.getString(R.string.pending_retry)
+                        sender.muted + sender.dropped > 0 ->
+                            ctx.getString(R.string.pending_partial, sender.sent, sender.muted, sender.dropped)
+                        else -> ctx.getString(R.string.pending_sent, sender.sent)
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                message = ctx.getString(R.string.pending_retry)
+            } finally {
+                sendingSaved = false
+            }
         }
     }
 
@@ -342,24 +410,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---- ядро ----
 
     fun refreshCore() {
+        if (!configured) return
         coreJob = viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                CoreClient(prefs.coreUrl, prefs.uid, route = route()).health()
-            }
-            coreOnline = ok
-            coreViaRemote = ok && route().onFallback
-            if (!ok) return@launch
-            when (val r = withContext(Dispatchers.IO) { api().status() }) {
+            val r = withContext(Dispatchers.IO) { api().status() }
+            val wasOffline = coreOnline == false || day.error != null
+            val firstFailure = coreOnline != false
+            coreOnline = r is ApiResult.Ok
+            coreViaRemote = coreOnline == true && route().onFallback
+            when (r) {
                 is ApiResult.Ok -> {
+                    if (wasOffline && tab == Tab.DAY && !day.loading) loadDay()
+                    val hadStatus = coreStatus != null
+                    val previous = coreStatus?.batch?.last?.finishedAt
                     val wasRunning = coreStatus?.batch?.running == true
                     val tailsBefore = coreStatus?.tails
                     coreStatus = r.value
                     // Ядро разобрало новое — открытый список «Хвостов» перечитываем сам.
                     if (tab == Tab.TAILS && tailsBefore != null && r.value.tails != tailsBefore) loadTails()
                     privacy = r.value.privacy ?: privacy
-                    if (wasRunning && r.value.batch?.running != true) onBatchFinished()
+                    if ((wasRunning || (hadStatus && previous != r.value.batch?.last?.finishedAt))
+                        && r.value.batch?.running != true) onBatchFinished()
                 }
-                is ApiResult.Fail -> if (r.code == 401) message = r.text()
+                is ApiResult.Fail -> if (r.code == 401 && firstFailure) message = r.text()
             }
         }
     }
@@ -443,11 +515,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- день ----
 
+    /** Текущая дата обновляется только на видимом экране, без фонового будильника. */
+    private fun syncDay(): Boolean {
+        val today = LocalDate.now()
+        if (!dayRequests.advance(date, today, openedId != null || readingSpeech)) return false
+        date = today
+        return true
+    }
+
     fun shiftDay(days: Long) {
         val next = date.plusDays(days)
         if (next.isAfter(LocalDate.now())) return
         date = next
         loadDay()
+    }
+
+    fun goLatest() {
+        val latest = day.value?.latest
+        if (latest != null) {
+            val target = runCatching { LocalDate.parse(latest) }.getOrNull() ?: return
+            if (target.isAfter(LocalDate.now())) return
+            date = target
+            loadDay()
+            return
+        }
+        // Ядра до 1.6 не сообщают последнюю дату. Поиск только по нажатию.
+        if (day.loading) return
+        val ticket = dayRequests.begin()
+        val origin = date
+        day = Loadable(day.value, loading = true)
+        viewModelScope.launch {
+            for (step in 1L..7L) {
+                val target = origin.minusDays(step)
+                val result = withContext(Dispatchers.IO) { api().day(target.toString()) }
+                if (date != origin || !dayRequests.isCurrent(ticket)) return@launch
+                if (result is ApiResult.Fail) {
+                    day = Loadable(day.value, error = result.text())
+                    return@launch
+                }
+                if (result is ApiResult.Ok && result.value.conversations.any { it.status == "closed" }) {
+                    date = target
+                    dayCache[target] = result.value
+                    day = Loadable(result.value)
+                    refreshPhoneCalls(restart = true)
+                    return@launch
+                }
+            }
+            day = Loadable(day.value, error = ctx.getString(R.string.log_no_week))
+        }
     }
 
     fun goToday() {
@@ -456,15 +571,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadDay(force: Boolean = false) {
+        if (!configured) return
+        val ticket = dayRequests.begin()
         val target = date
         refreshPhoneCalls(restart = true)
         val cached = dayCache[target]
         day = Loadable(cached, loading = true)
         viewModelScope.launch {
             val r = withContext(Dispatchers.IO) {
-                api().day(if (target == LocalDate.now()) null else target.toString())
+                api().day(target.toString())
             }
-            if (target != date) return@launch
+            if (target != date || !dayRequests.isCurrent(ticket)) return@launch
             day = when (r) {
                 is ApiResult.Ok -> {
                     dayCache[target] = r.value
@@ -477,6 +594,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---- разговор ----
+
+    /** Не кладём дословный текст в кэш дней и состояние приложения. */
+    suspend fun recentSpeech(): Loadable<RecentSpeech> {
+        val result = withContext(Dispatchers.IO) { api().recentSpeech() }
+        return when (result) {
+            is ApiResult.Ok -> Loadable(result.value)
+            is ApiResult.Fail -> Loadable(error = result.text())
+        }
+    }
 
     fun openConversation(id: Long) {
         openedId = id
@@ -559,6 +685,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Подбирает к каждой метке разговор из ленты её дня (ленты кэшируются). */
     private fun linkMoments() {
+        if (!configured) return
         val moments = notes.filter { it.moment }
         if (moments.isEmpty()) return
         viewModelScope.launch {
@@ -579,6 +706,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Открыть «Хвосты» (из уведомления, виджета); [callId] — звонок, на котором встать. */
     fun openTails(callId: String?) {
+        if (!configured) { showSettings = true; return }
         tab = Tab.TAILS
         showSettings = false
         tailSection = TailSection.NEW
@@ -595,7 +723,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         tails = Loadable(tails.value, loading = true)
         viewModelScope.launch {
             val r = withContext(Dispatchers.IO) {
-                api().tails().also { if (it is ApiResult.Ok) TailsWidget.save(ctx, it.value) }
+                api().tails(status = "all", source = "all", limit = 1000).also { if (it is ApiResult.Ok) TailsWidget.save(ctx, it.value) }
             }
             tails = when (r) {
                 is ApiResult.Ok -> Loadable(r.value)
@@ -687,14 +815,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * Итог, который уже не изменится (`analysed`, `empty`), повторно не спрашиваем.
      */
     fun refreshPhoneCalls(restart: Boolean = false) {
+        if (!callsEnabled) {
+            phoneCallsJob?.cancel()
+            phoneCalls = emptyList()
+            return
+        }
         if (restart) phoneCallsJob?.cancel() else if (phoneCallsJob?.isActive == true) return
         val target = date
         if (phoneCallsDate != target) phoneCalls = emptyList()
         phoneCallsJob = viewModelScope.launch {
             val list = withContext(Dispatchers.IO) {
                 val journal = CallsSync.journal(ctx)
-                CallsSync.ledger(ctx).onDay(target, ZoneId.systemDefault()).map {
-                    PhoneCall(it, journal.entry(it.callId)?.status == CallJournal.SENT)
+                CallsSync.ledger(ctx).onDay(target, ZoneId.systemDefault()).mapNotNull {
+                    val status = journal.entry(it.callId)?.status
+                    if (status == CallJournal.MUTED) null else PhoneCall(it, status == CallJournal.SENT)
                 }
             }
             if (target != date) return@launch
@@ -781,16 +915,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** «Перезвонить» — по журналу вызовов на телефоне. */
     fun loadCallbacks() {
         viewModelScope.launch {
-            val allowed = CallsSync.canReadCallLog(ctx)
+            val allowed = callsEnabled && CallsSync.canReadCallLog(ctx)
             callLogAllowed = allowed
             if (!allowed) {
                 callbackList = emptyList()
                 return@launch
             }
-            callbackList = withContext(Dispatchers.IO) {
+            val found = withContext(Dispatchers.IO) {
                 val now = System.currentTimeMillis()
                 callbacks(CallsSync.readCallLog(ctx, now - CALLBACK_WINDOW_MS - 24 * 3_600_000L), now, prefs.hiddenCallbacks)
             }
+            if (callsEnabled) callbackList = found
         }
     }
 
@@ -823,6 +958,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun disableCalls() {
         prefs.callsEnabled = false
         callsEnabled = false
+        followUpCalls?.cancel()
+        phoneCallsJob?.cancel()
+        phoneCalls = emptyList()
+        callLogAllowed = false
+        callbackList = emptyList()
+        callsFolder = prefs.callsFolder
     }
 
     fun chooseCallsRange(range: Int) {
@@ -832,17 +973,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun editCallsFolder(folder: String) {
-        prefs.callsFolder = folder.trim()
+        // Промежуточный текст не меняет папку работающей службы.
         callsFolder = folder
     }
 
+    fun applyCallsFolder() {
+        val path = normalCallFolder(callsFolder) ?: return
+        prefs.callsFolder = path
+        callsFolder = path
+        syncCalls()
+    }
+
     fun syncCalls() {
-        if (!prefs.callsEnabled || callsSyncing) return
+        if (!configured || !prefs.callsEnabled || callsSyncing) return
+        followUpCalls?.cancel()
         callsSyncing = true
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { CallsSync.runOnce(ctx) }
-            callsStats = readCallsStats()
-            callsSyncing = false
+            try {
+                val recheck = withContext(Dispatchers.IO) { CallsSync.runOnce(ctx) }
+                callsStats = readCallsStats()
+                if (tab == Tab.DAY && callsEnabled) refreshPhoneCalls(restart = true)
+                if (recheck && !bridgeWanted && RecorderService.screenOpen) {
+                    followUpCalls = viewModelScope.launch {
+                        delay(CallScanSchedule.STABLE_MS)
+                        if (!bridgeWanted && RecorderService.screenOpen && callsEnabled) {
+                            followUpCalls = null
+                            syncCalls()
+                        }
+                    }
+                }
+            } finally {
+                callsSyncing = false
+            }
         }
     }
 
@@ -863,22 +1025,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- настройки ----
 
-    fun saveConnection(url: String, remoteUrl: String, uid: String, token: String) {
-        prefs.coreUrl = url.trim().ifEmpty { Prefs.DEFAULT_URL }
-        prefs.coreUrlRemote = remoteUrl.trim()
-        prefs.uid = uid.trim().ifEmpty { Prefs.DEFAULT_UID }
-        prefs.apiToken = token.trim()
+    fun saveConnection(url: String, remoteUrl: String, uid: String, token: String): Boolean {
+        if (sendingSaved || !Pairing.validBase(url) || (remoteUrl.isNotBlank() && !Pairing.validBase(remoteUrl))) return false
+        val first = !configured
+        prefs.saveConnection(url.trim().removeSuffix("/"), remoteUrl.trim().removeSuffix("/"),
+            uid.trim().ifEmpty { Prefs.DEFAULT_UID }, token.trim())
+        configured = true
+        coreJob?.cancel()
+        coreOnline = null
+        coreStatus = null
         dayCache.clear()
-        refreshCore()
-        loadDay()
-        // Служба читает адрес при старте — перезапуск, чтобы подхватила.
+        momentLinks.clear()
+        if (first) {
+            tab = Tab.HOME
+            showSettings = false
+            message = ctx.getString(R.string.saved)
+            onResume()
+        } else {
+            refreshCore()
+            loadDay()
+        }
+        // Меняем сетевой клиент без обрыва BLE и паузы в записи.
         if (bridgeWanted) {
-            RecorderService.stop(ctx)
-            viewModelScope.launch {
-                delay(1_500)
-                startBridge()
+            try {
+                RecorderService.reload(ctx)
+            } catch (e: Exception) {
+                message = ctx.getString(R.string.bridge_start_failed, e.message ?: "")
             }
         }
+        return true
     }
 
     fun setTheme(mode: Int) {

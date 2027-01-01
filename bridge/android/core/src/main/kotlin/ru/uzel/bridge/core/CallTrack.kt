@@ -136,19 +136,19 @@ class CallLedger(private val file: File, private val clock: () -> Long = System:
 
     /** Добавить найденное (метаданные и имя файла); файл переписывается, только если что-то изменилось. */
     @Synchronized
-    fun record(found: List<Pair<CallMeta, String>>) {
+    fun record(found: List<Pair<CallMeta, String>>, muted: Set<String> = emptySet()) {
         var changed = false
         val cutoff = clock() - FOUND_WINDOW_MS
         for ((m, fileName) in found) {
             // Старое не добавляем вовсе: иначе оно бы тут же выпадало и файл переписывался каждый проход.
-            if (m.startedAtMs < cutoff) continue
+            if (m.startedAtMs < cutoff || m.callId in muted) continue
             val e = Entry(m.callId, fileName, m.startedAtMs, m.name, m.number, m.direction, m.durationS)
             if (entries[m.callId] != e) {
                 entries[m.callId] = e
                 changed = true
             }
         }
-        val old = entries.values.filter { it.startedAtMs < cutoff }.map { it.callId }
+        val old = entries.values.filter { it.startedAtMs < cutoff || it.callId in muted }.map { it.callId }
         if (old.isNotEmpty()) {
             old.forEach { entries.remove(it) }
             changed = true

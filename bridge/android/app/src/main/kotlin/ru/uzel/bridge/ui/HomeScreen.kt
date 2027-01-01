@@ -2,13 +2,8 @@ package ru.uzel.bridge.ui
 
 import android.content.Intent
 import android.content.res.Resources
+import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -22,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -32,9 +28,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Battery5Bar
 import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.BatteryFull
-import androidx.compose.material.icons.rounded.BatteryUnknown
+import androidx.compose.material.icons.automirrored.rounded.BatteryUnknown
 import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.BluetoothSearching
+import androidx.compose.material.icons.automirrored.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Computer
@@ -71,6 +67,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -88,8 +85,9 @@ import kotlin.math.sin
 /** Во что сейчас складывается состояние моста — для приборного блока экрана. */
 private enum class Mood(val title: Int, val icon: ImageVector) {
     OFF(R.string.mood_off, Icons.Rounded.PowerSettingsNew),
+    RADIO_OFF(R.string.mood_radio_off, Icons.AutoMirrored.Rounded.BluetoothSearching),
     STARTING(R.string.mood_starting, Icons.Rounded.Timer),
-    SEARCHING(R.string.mood_searching, Icons.Rounded.BluetoothSearching),
+    SEARCHING(R.string.mood_searching, Icons.AutoMirrored.Rounded.BluetoothSearching),
     LISTENING(R.string.mood_listening, Icons.Rounded.GraphicEq),
     QUIET(R.string.mood_quiet, Icons.Rounded.SignalCellularAlt),
 }
@@ -99,6 +97,7 @@ private fun moodOf(vm: AppViewModel, now: Long): Mood {
     return when {
         !vm.bridgeWanted -> Mood.OFF
         !s.isFresh(now) -> Mood.STARTING
+        s.waitingForBluetooth -> Mood.RADIO_OFF
         !s.connected -> Mood.SEARCHING
         now - s.lastFrameAt < 4_000 -> Mood.LISTENING
         else -> Mood.QUIET
@@ -110,7 +109,7 @@ private fun moodOf(vm: AppViewModel, now: Long): Mood {
 fun HomeScreen(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Unit) {
     val now = vm.nowMs
     val mood = moodOf(vm, now)
-    val wide = isWide()
+    val wide = twoPanels()
     val scroll = rememberScrollState()
 
     Column(
@@ -118,7 +117,7 @@ fun HomeScreen(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Un
     ) {
         if (wide) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Column(Modifier.weight(1f)) { Hero(vm, mood, onStart) }
+                Column(Modifier.weight(1f)) { Hero(vm, mood, onStart, openIntent) }
                 Column(Modifier.weight(1f)) {
                     ExitAlert(vm, openIntent)
                     Stats(vm, now)
@@ -128,7 +127,7 @@ fun HomeScreen(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Un
                 }
             }
         } else {
-            Hero(vm, mood, onStart)
+            Hero(vm, mood, onStart, openIntent)
             ExitAlert(vm, openIntent)
             Stats(vm, now)
             CoreCard(vm)
@@ -138,14 +137,14 @@ fun HomeScreen(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Un
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
-private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit) {
+private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit, openIntent: (Intent) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val signalColor by animateColorAsState(
         when (mood) {
             Mood.OFF -> scheme.outline
-            Mood.STARTING, Mood.SEARCHING -> scheme.tertiary
+            Mood.STARTING, Mood.SEARCHING, Mood.RADIO_OFF -> scheme.tertiary
             Mood.LISTENING, Mood.QUIET -> scheme.primary
         },
         label = "signal",
@@ -153,12 +152,12 @@ private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit) {
     val borderColor by animateColorAsState(
         when (mood) {
             Mood.LISTENING -> scheme.primary.copy(alpha = 0.45f)
-            Mood.SEARCHING, Mood.STARTING -> scheme.tertiary.copy(alpha = 0.4f)
+            Mood.SEARCHING, Mood.STARTING, Mood.RADIO_OFF -> scheme.tertiary.copy(alpha = 0.4f)
             else -> scheme.outlineVariant
         },
         label = "border",
     )
-    val res = LocalContext.current.resources
+    val res = LocalResources.current
 
     Surface(
         shape = InstrumentLargeRadius,
@@ -166,15 +165,19 @@ private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit) {
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth(),
     ) {
+        val compact = compactPhone()
         Column(
-            Modifier.padding(horizontal = 22.dp, vertical = 24.dp),
+            Modifier.padding(horizontal = if (compact) 12.dp else 22.dp, vertical = if (compact) 14.dp else 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            SignalDial(mood = mood, accent = signalColor, ringDim = scheme.outlineVariant)
-            Spacer(Modifier.height(18.dp))
+            if (!compact) {
+                SignalDial(mood = mood, accent = signalColor, ringDim = scheme.outlineVariant)
+                Spacer(Modifier.height(18.dp))
+            }
             Text(
-                stringResource(mood.title),
+                stringResource(if (mood == Mood.LISTENING && vm.privacy?.recording == false) R.string.private_listening else mood.title),
                 style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
                 fontWeight = FontWeight.Bold,
             )
             Spacer(Modifier.height(6.dp))
@@ -185,7 +188,7 @@ private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit) {
             ) {
                 Text(
                     heroSubtitle(res, vm, mood),
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                    style = MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -214,21 +217,30 @@ private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit) {
                     }
                 }
             }
-            Spacer(Modifier.height(22.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Spacer(Modifier.height(if (compact) 12.dp else 22.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (vm.bridgeWanted) {
                     OutlinedButton(
                         onClick = vm::stopBridge,
-                        modifier = Modifier.height(50.dp),
+                        modifier = Modifier.heightIn(min = 50.dp),
                         shapes = ButtonDefaults.shapes(),
                     ) {
                         Icon(Icons.Rounded.PowerSettingsNew, null, Modifier.size(18.dp))
                         Spacer(Modifier.size(8.dp))
                         Text(stringResource(R.string.action_turn_off))
                     }
-                    Button(
+                    if (mood == Mood.RADIO_OFF) {
+                        Button(
+                            onClick = { openIntent(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
+                            modifier = Modifier.heightIn(min = 50.dp),
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Text(stringResource(R.string.action_radio), textAlign = TextAlign.Center)
+                        }
+                    } else Button(
                         onClick = { vm.addMoment() },
-                        modifier = Modifier.height(50.dp),
+                        modifier = Modifier.heightIn(min = 50.dp),
                         shapes = ButtonDefaults.shapes(),
                     ) {
                         Icon(Icons.Rounded.BookmarkAdd, null, Modifier.size(18.dp))
@@ -238,12 +250,12 @@ private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit) {
                 } else {
                     Button(
                         onClick = onStart,
-                        modifier = Modifier.height(54.dp).fillMaxWidth(0.84f),
+                        modifier = Modifier.heightIn(min = 54.dp).fillMaxWidth(if (compact) 1f else 0.92f),
                         shapes = ButtonDefaults.shapes(),
                     ) {
                         Icon(Icons.Rounded.PowerSettingsNew, null)
                         Spacer(Modifier.size(10.dp))
-                        Text(stringResource(R.string.action_turn_on_bridge), style = MaterialTheme.typography.titleMedium)
+                        Text(stringResource(R.string.action_turn_on_bridge), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                     }
                 }
             }
@@ -252,26 +264,27 @@ private fun Hero(vm: AppViewModel, mood: Mood, onStart: () -> Unit) {
 }
 
 /**
- * Приборный индикатор УЗЛА: азимутальная шкала из 36 делений, расходящийся радарный
- * импульс при приёме звука и вращающийся трёхлепестковый контур узла вокруг центра.
+ * Цвет и форма индикатора меняются при смене состояния. Пока оно неизменно,
+ * графике не нужен отдельный цикл обновления.
  */
 @Composable
 private fun SignalDial(mood: Mood, accent: Color, ringDim: Color) {
     val scheme = MaterialTheme.colorScheme
-    val tr = rememberInfiniteTransition(label = "dial")
-    val spin by tr.animateFloat(
-        0f, 360f,
-        infiniteRepeatable(tween(if (mood == Mood.LISTENING) 10_000 else 28_000, easing = LinearEasing)),
-        label = "spin",
-    )
-    val pulse by tr.animateFloat(
-        0f, 1f,
-        infiniteRepeatable(tween(1_900, easing = LinearEasing), RepeatMode.Restart),
-        label = "pulse",
-    )
-    val active = mood != Mood.OFF
-
-    Box(Modifier.size(184.dp), contentAlignment = Alignment.Center) {
+    // В ожидании нет повода будить графический процессор на каждом кадре.
+    if (mood == Mood.OFF || mood == Mood.RADIO_OFF) {
+        Surface(
+            shape = CircleShape,
+            color = scheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, ringDim),
+            modifier = Modifier.size(82.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(mood.icon, null, tint = accent, modifier = Modifier.size(36.dp))
+            }
+        }
+        return
+    }
+    Box(Modifier.size(146.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val c = Offset(size.width / 2f, size.height / 2f)
             val maxR = size.minDimension / 2f
@@ -284,7 +297,7 @@ private fun SignalDial(mood: Mood, accent: Color, ringDim: Color) {
                 val major = i % 3 == 0
                 val rOuter = maxR - 4.dp.toPx()
                 val rInner = rOuter - (if (major) 8.dp else 4.dp).toPx()
-                val lit = active && ((i * 10 + spin.toInt()) % 360) < (if (mood == Mood.LISTENING) 150 else 70)
+                val lit = i < (if (mood == Mood.LISTENING) 15 else 7)
                 drawLine(
                     color = if (lit) accent.copy(alpha = 0.85f) else ringDim,
                     start = Offset(c.x + (rInner * cos(rad)).toFloat(), c.y + (rInner * sin(rad)).toFloat()),
@@ -294,10 +307,9 @@ private fun SignalDial(mood: Mood, accent: Color, ringDim: Color) {
                 )
             }
 
-            // Расходящиеся волны при активном приёме или поиске кулона.
+            // Кольца сигнала при приёме или поиске кулона.
             if (mood == Mood.LISTENING || mood == Mood.SEARCHING) {
-                for (offset in listOf(0f, 0.5f)) {
-                    val p = (pulse + offset) % 1f
+                for (p in listOf(0.15f, 0.65f)) {
                     drawCircle(
                         color = accent.copy(alpha = 0.30f * (1f - p)),
                         radius = maxR * (0.44f + 0.42f * p),
@@ -310,7 +322,7 @@ private fun SignalDial(mood: Mood, accent: Color, ringDim: Color) {
             // Трёхлепестковый контур узла (фирменная геометрия УЗЛА).
             val baseR = maxR * 0.58f
             val amp = maxR * (if (mood == Mood.LISTENING) 0.10f else 0.065f)
-            rotate(degrees = if (active) spin else 0f, pivot = c) {
+            rotate(degrees = if (mood == Mood.LISTENING) -30f else 30f, pivot = c) {
                 val knot = Path()
                 val steps = 120
                 for (i in 0..steps) {
@@ -323,7 +335,7 @@ private fun SignalDial(mood: Mood, accent: Color, ringDim: Color) {
                 knot.close()
                 drawPath(
                     path = knot,
-                    color = accent.copy(alpha = if (active) 0.9f else 0.45f),
+                    color = accent.copy(alpha = 0.9f),
                     style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round),
                 )
             }
@@ -332,8 +344,8 @@ private fun SignalDial(mood: Mood, accent: Color, ringDim: Color) {
         // Центральное ядро с пиктограммой режима.
         Surface(
             shape = CircleShape,
-            color = if (active) accent.copy(alpha = 0.16f) else scheme.surfaceContainerHigh,
-            border = BorderStroke(1.5.dp, accent.copy(alpha = if (active) 0.65f else 0.35f)),
+            color = accent.copy(alpha = 0.16f),
+            border = BorderStroke(1.5.dp, accent.copy(alpha = 0.65f)),
             modifier = Modifier.size(82.dp),
         ) {
             Box(contentAlignment = Alignment.Center) {
@@ -347,11 +359,12 @@ private fun heroSubtitle(res: Resources, vm: AppViewModel, mood: Mood): String {
     val s = vm.snapshot
     return when (mood) {
         Mood.OFF -> res.getString(R.string.hero_off)
+        Mood.RADIO_OFF -> res.getString(R.string.hero_radio_off)
         Mood.STARTING -> res.getString(R.string.hero_starting)
         Mood.SEARCHING -> res.getString(R.string.hero_searching)
         Mood.LISTENING, Mood.QUIET -> buildString {
             append(res.getString(if (mood == Mood.LISTENING) R.string.hero_sound else R.string.hero_silence))
-            if (s.startedAt > 0) append(res.getString(R.string.hero_since, hm(s.startedAt)))
+            if (mood == Mood.LISTENING && s.startedAt > 0) append(res.getString(R.string.hero_since, hm(s.startedAt)))
             if (s.lastSentAt > 0) append(res.getString(R.string.hero_sent, agoText(res, s.lastSentAt)))
         }
     }
@@ -366,15 +379,39 @@ private fun privacyText(res: Resources, until: String?): String {
 @Composable
 private fun Stats(vm: AppViewModel, now: Long) {
     val s = vm.snapshot
+    if (!vm.bridgeWanted || !s.connected) {
+        if (s.spooled > 0) {
+            Text(
+                stringResource(R.string.pending_audio, s.spooled),
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (!vm.bridgeWanted) {
+                FilledTonalButton(onClick = vm::sendSavedAudio, enabled = !vm.sendingSaved) {
+                    Text(stringResource(if (vm.sendingSaved) R.string.pending_sending else R.string.pending_send))
+                }
+            }
+        }
+        return
+    }
     val fresh = s.isFresh(now)
     val battery = s.batteryPercent.takeIf { fresh && s.connected }
     val scheme = MaterialTheme.colorScheme
-    val locale = LocalContext.current.resources.locale()
+    val locale = LocalResources.current.locale()
     SectionHeader(stringResource(R.string.section_pendant))
+    if (s.interruptedAt > 0) {
+        Text(
+            text = stringResource(R.string.link_was_lost, hm(s.interruptedAt)) +
+                if (s.lost > 0) " " + stringResource(R.string.link_skipped, s.lost) else "",
+            color = scheme.onSurface,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.padding(bottom = 10.dp),
+        )
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         StatTile(
             icon = when {
-                battery == null -> Icons.Rounded.BatteryUnknown
+                battery == null -> Icons.AutoMirrored.Rounded.BatteryUnknown
                 battery <= 15 -> Icons.Rounded.BatteryAlert
                 battery >= 90 -> Icons.Rounded.BatteryFull
                 else -> Icons.Rounded.Battery5Bar
@@ -387,11 +424,14 @@ private fun Stats(vm: AppViewModel, now: Long) {
         )
         StatTile(
             icon = Icons.Rounded.SignalCellularAlt,
-            value = if (fresh && s.packets + s.lost > 0) {
-                String.format(locale, "%.1f%%", s.lossRatio * 100)
-            } else "—",
-            label = stringResource(R.string.stat_loss),
-            accent = if (s.lossRatio > 0.05) scheme.error else scheme.primary,
+            value = when {
+                !fresh -> "—"
+                s.interruptions > 0 -> s.interruptions.toString()
+                s.showLossPercent -> String.format(locale, "%.1f%%", s.lossRatio * 100)
+                else -> "—"
+            },
+            label = stringResource(if (s.interruptions > 0) R.string.stat_interruptions else R.string.stat_loss),
+            accent = if (s.interruptions > 0) scheme.tertiary else if (s.lossRatio > 0.05) scheme.error else scheme.primary,
             modifier = Modifier.weight(1f),
         )
     }
@@ -421,7 +461,7 @@ private fun Stats(vm: AppViewModel, now: Long) {
 private fun PcAudioRow(vm: AppViewModel) {
     val line = vm.pcAudio
     val scheme = MaterialTheme.colorScheme
-    val res = LocalContext.current.resources
+    val res = LocalResources.current
     Surface(
         shape = InstrumentRadius,
         color = scheme.surfaceContainer,
@@ -462,7 +502,6 @@ private fun CoreCard(vm: AppViewModel) {
     val scheme = MaterialTheme.colorScheme
     val online = vm.coreOnline
     val st = vm.coreStatus
-    val res = LocalContext.current.resources
     SectionHeader(stringResource(R.string.section_core))
     Surface(
         shape = InstrumentLargeRadius,
@@ -485,7 +524,6 @@ private fun CoreCard(vm: AppViewModel) {
                 Text(
                     when (online) {
                         true -> stringResource(R.string.core_online) +
-                            (st?.version?.let { stringResource(R.string.core_version, it) } ?: "") +
                             (if (vm.coreViaRemote) stringResource(R.string.core_via_remote) else "")
                         false -> stringResource(R.string.core_offline)
                         null -> stringResource(R.string.core_checking)
@@ -494,17 +532,11 @@ private fun CoreCard(vm: AppViewModel) {
                     fontWeight = FontWeight.SemiBold,
                 )
             }
-            if (online == true && st != null) {
+            if (online == true && st != null && st.pending > 0) {
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    stringResource(
-                        R.string.core_memory,
-                        res.count(R.plurals.conversations, st.conversations),
-                        res.count(R.plurals.tasks, st.tasks),
-                        res.count(R.plurals.facts, st.facts),
-                        st.pending,
-                    ),
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    stringResource(R.string.audio_waiting, st.pending),
+                    style = MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant,
                 )
             }
@@ -543,8 +575,9 @@ private fun CoreCard(vm: AppViewModel) {
 private fun BatchCard(vm: AppViewModel) {
     val b = vm.coreStatus?.batch ?: return
     val scheme = MaterialTheme.colorScheme
-    val res = LocalContext.current.resources
+    val res = LocalResources.current
     val online = vm.coreOnline == true
+    if (!online) return
     SectionHeader(stringResource(R.string.section_batch))
     Surface(
         shape = InstrumentLargeRadius,
@@ -674,7 +707,7 @@ private fun ExitAlert(vm: AppViewModel, openIntent: (Intent) -> Unit) {
             Text(stringResource(R.string.exit_alert_title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = scheme.onErrorContainer)
             Spacer(Modifier.height(4.dp))
             Text(
-                stringResource(R.string.exit_alert_text, whenText(ctx.resources, e.atMs)),
+                stringResource(R.string.exit_alert_text, whenText(LocalResources.current, e.atMs)),
                 style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onErrorContainer,
             )

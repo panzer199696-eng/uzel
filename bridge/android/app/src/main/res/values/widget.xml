@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Виджет «Хвосты»: цвета в тон приборной палитре УЗЛА. На Android 12+ — из обоев (values-v31). -->
+<!-- Виджет «Дела». Палитра задаётся в design/tokens.json. -->
 <resources>
-    <color name="widget_bg">#FFF3F6F4</color>
-    <color name="widget_text">#FF111916</color>
-    <color name="widget_text_dim">#FF56655E</color>
-    <color name="widget_accent">#FF0D7A5F</color>
+    <color name="widget_bg">#FFF8FAF9</color>
+    <color name="widget_text">#FF152923</color>
+    <color name="widget_text_dim">#FF526862</color>
+    <color name="widget_accent">#FF08795D</color>
     <color name="widget_on_accent">#FFFFFFFF</color>
 
     <style name="WidgetRow">

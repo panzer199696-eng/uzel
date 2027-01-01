@@ -39,11 +39,12 @@ class BridgeTileService : TileService() {
         if (prefs.autoStart) {
             prefs.autoStart = false
             RecorderService.stop(this)
-        } else if (missingPermissions().isEmpty()) {
+        } else if (prefs.coreUrl.isNotBlank() && missingPermissions().isEmpty()) {
             prefs.autoStart = true
             try {
                 RecorderService.start(this)
             } catch (e: Exception) {
+                prefs.autoStart = false
                 Toast.makeText(this, R.string.open_app_to_start, Toast.LENGTH_LONG).show()
             }
         } else {
@@ -57,7 +58,9 @@ class BridgeTileService : TileService() {
         qsTile?.apply {
             state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             label = getString(R.string.tile_bridge)
-            subtitle = getString(if (on) R.string.tile_on else R.string.tile_off)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                subtitle = getString(if (on) R.string.tile_on else R.string.tile_off)
+            }
             updateTile()
         }
     }

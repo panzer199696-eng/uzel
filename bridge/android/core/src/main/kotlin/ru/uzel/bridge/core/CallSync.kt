@@ -115,9 +115,12 @@ internal fun looksLikeNumber(label: String): Boolean =
 fun matchCallLog(startedAtMs: Long, label: String?, log: List<CallLogEntry>, toleranceMs: Long = 180_000): CallLogEntry? {
     val near = log.filter { it.type.talked && kotlin.math.abs(it.dateMs - startedAtMs) <= toleranceMs }
     if (near.isEmpty()) return null
+    if (label != null && looksLikeNumber(label)) {
+        // Явный другой номер — это другой человек, даже в ту же минуту.
+        return near.filter { sameNumber(it.number, label) }.minByOrNull { kotlin.math.abs(it.dateMs - startedAtMs) }
+    }
     val byLabel = if (label == null) emptyList() else near.filter {
-        (it.name != null && it.name.trim().equals(label, ignoreCase = true)) ||
-            (looksLikeNumber(label) && sameNumber(it.number, label))
+        it.name != null && it.name.trim().equals(label, ignoreCase = true)
     }
     return byLabel.ifEmpty { near }.minByOrNull { kotlin.math.abs(it.dateMs - startedAtMs) }
 }
@@ -128,16 +131,19 @@ fun matchCallLog(startedAtMs: Long, label: String?, log: List<CallLogEntry>, tol
  * чужим `call_id` (он зависит от размера). Память — только в процессе: после
  * перезапуска файл просто будет замечен ещё раз.
  */
-class StabilityTracker(private val quietMs: Long = 10_000) {
-    private data class Seen(val size: Long, val since: Long)
+class StabilityTracker(private val quietMs: Long = CallScanSchedule.STABLE_MS) {
+    private data class Seen(val size: Long, val since: Long, val modifiedAtMs: Long)
 
     private val seen = HashMap<String, Seen>()
 
     @Synchronized
-    fun observe(key: String, size: Long, now: Long): Boolean {
+    fun forget(key: String) { seen.remove(key) }
+
+    @Synchronized
+    fun observe(key: String, size: Long, now: Long, modifiedAtMs: Long = 0): Boolean {
         val prev = seen[key]
-        if (prev == null || prev.size != size) {
-            seen[key] = Seen(size, now)
+        if (prev == null || prev.size != size || prev.modifiedAtMs != modifiedAtMs || now < prev.since) {
+            seen[key] = Seen(size, now, modifiedAtMs)
             return false
         }
         return now - prev.since >= quietMs
@@ -169,6 +175,9 @@ class CallJournal(private val file: File, private val clock: () -> Long = System
     fun entry(callId: String): Entry? = entries[callId]
 
     @Synchronized
+    fun mutedIds(): Set<String> = entries.values.filter { it.status == MUTED }.mapTo(HashSet()) { it.callId }
+
+    @Synchronized
     fun isDone(callId: String): Boolean = entries[callId]?.status.let { it == SENT || it == MUTED }
 
     /** Пора ли пробовать: нового нет в журнале, ошибку — когда выйдет пауза, отказ — никогда. */
@@ -185,7 +194,8 @@ class CallJournal(private val file: File, private val clock: () -> Long = System
     @Synchronized
     fun markSent(callId: String, fileName: String, status: String) {
         val now = clock()
-        entries[callId] = Entry(callId, fileName, status, (entries[callId]?.attempts ?: 0) + 1, 0, null, now)
+        val shownName = if (status == MUTED) "" else fileName
+        entries[callId] = Entry(callId, shownName, status, (entries[callId]?.attempts ?: 0) + 1, 0, null, now)
         prune(now)
         save()
     }
@@ -279,7 +289,10 @@ class CallJournal(private val file: File, private val clock: () -> Long = System
 }
 
 /** Аудиофайл из MediaStore. [key] — его id там; [addedAtMs] — когда файл появился. */
-data class Recording(val key: String, val fileName: String, val size: Long, val addedAtMs: Long)
+data class Recording(
+    val key: String, val fileName: String, val size: Long, val addedAtMs: Long,
+    val modifiedAtMs: Long = 0,
+)
 
 /** Параметры `POST /ingest/call` (контракт v1). */
 data class CallMeta(
@@ -300,7 +313,10 @@ data class CallUpload(val recording: Recording, val meta: CallMeta)
  * [found] — дописанные записи и уже доставленные (без заглушённых приватностью): по ним
  * карточки звонков в «Дне» (1.3.0).
  */
-data class CallPlan(val ready: List<CallUpload>, val waiting: Int, val found: List<CallUpload> = emptyList())
+data class CallPlan(
+    val ready: List<CallUpload>, val waiting: Int, val found: List<CallUpload> = emptyList(),
+    val recheck: Boolean = false,
+)
 
 /**
  * Один проход синхронизации: что из записей не раньше [sinceMs] уже можно
@@ -319,14 +335,13 @@ fun planCalls(
     val ready = ArrayList<CallUpload>()
     val found = ArrayList<CallUpload>()
     var waiting = 0
+    var recheck = false
     for (rec in recordings) {
         val parsed = parseRecordingName(rec.fileName, zone)
         val ext = parsed?.ext ?: rec.fileName.substringAfterLast('.', "").lowercase()
         if (ext !in CALL_EXTS) continue
         val startedAt = parsed?.startedAtMs ?: rec.addedAtMs
         if (startedAt < sinceMs) continue
-        // Пока файл растёт, call_id ещё не окончательный — сначала дождаться.
-        val stable = tracker.observe(rec.key, rec.size, now)
         val id = callId(rec.fileName, rec.size)
         if (journal.isDone(id)) {
             // Заглушённый приватностью звонок на ПК не лёг — карточки ему не нужно; старше
@@ -336,6 +351,9 @@ fun planCalls(
             }
             continue
         }
+        // Ожидаем устойчивый размер и время изменения. Медленный сетевой повтор живёт отдельно.
+        val stable = tracker.observe(rec.key, rec.size, now, rec.modifiedAtMs)
+        if (!stable && journal.isDue(id, now)) recheck = true
         val upload = if (stable) CallUpload(rec, meta(id, parsed, startedAt, ext, log)) else null
         upload?.let { found.add(it) }
         if (journal.hasError(id)) {
@@ -345,7 +363,7 @@ fun planCalls(
         waiting++
         if (upload != null) ready.add(upload)
     }
-    return CallPlan(ready, waiting, found)
+    return CallPlan(ready, waiting, found, recheck)
 }
 
 private fun meta(id: String, parsed: RecordingName?, startedAt: Long, ext: String, log: List<CallLogEntry>): CallMeta {

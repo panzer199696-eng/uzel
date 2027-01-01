@@ -1,6 +1,8 @@
 package ru.uzel.bridge.ui
 
 import android.content.Intent
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
 import android.content.res.Resources
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -55,6 +57,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -64,8 +67,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -86,22 +93,39 @@ private val TABS = listOf(
 
 /** Широкий экран — раскрытый Find N5 и вообще всё от 600 dp. */
 @Composable
-fun isWide(): Boolean = LocalConfiguration.current.screenWidthDp >= 600
+fun isWide(): Boolean {
+    val size = LocalWindowInfo.current.containerSize
+    return with(LocalDensity.current) { size.width.toDp() >= 600.dp }
+}
+
+@Composable
+internal fun twoPanels(): Boolean {
+    val size = LocalWindowInfo.current.containerSize
+    return with(LocalDensity.current) { size.width.toDp() >= 800.dp && fontScale < 1.3f }
+}
+
+@Composable
+internal fun compactPhone(): Boolean {
+    val size = LocalWindowInfo.current.containerSize
+    return with(LocalDensity.current) {
+        size.height.toDp() < 710.dp || size.width.toDp() < 360.dp || fontScale >= 1.2f
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun UzelApp(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Unit) {
     val snackbar = remember { SnackbarHostState() }
     val wide = isWide()
-    val res = LocalContext.current.resources
+    val res = LocalResources.current
     val deleted = stringResource(R.string.note_deleted)
     val undo = stringResource(R.string.action_undo)
     val scheme = MaterialTheme.colorScheme
 
     LaunchedEffect(vm.message) {
         val text = vm.message ?: return@LaunchedEffect
-        vm.message = null
         snackbar.showSnackbar(text, duration = SnackbarDuration.Short)
+        if (vm.message == text) vm.message = null
     }
     LaunchedEffect(vm.tailUndo) {
         val u = vm.tailUndo ?: return@LaunchedEffect
@@ -119,10 +143,10 @@ fun UzelApp(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Unit)
         SettingsScreen(vm, openIntent, onBack = { vm.showSettings = false })
         return
     }
-    BackHandler(enabled = vm.tab != Tab.HOME) { vm.tab = Tab.HOME }
+    BackHandler(enabled = vm.tab != vm.startTab) { vm.tab = vm.startTab }
 
     Row(Modifier.fillMaxSize().background(scheme.background)) {
-        if (wide) {
+        if (wide && vm.configured) {
             NavigationRail(
                 modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
                 containerColor = scheme.surfaceContainer,
@@ -147,45 +171,64 @@ fun UzelApp(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Unit)
             snackbarHost = { SnackbarHost(snackbar) },
             topBar = {
                 Column {
-                    LargeFlexibleTopAppBar(
-                        title = {
+                    val title: @Composable () -> Unit = {
+                        Text(
+                            stringResource(TABS.first { it.tab == vm.tab }.title),
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                    val subtitle: @Composable () -> Unit = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val dotColor = when {
+                                !vm.bridgeWanted -> scheme.outline
+                                vm.snapshot.connected -> scheme.primary
+                                else -> scheme.tertiary
+                            }
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                            Spacer(Modifier.width(7.dp))
                             Text(
-                                stringResource(TABS.first { it.tab == vm.tab }.title),
-                                fontWeight = FontWeight.Bold,
+                                subtitleFor(res, vm),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
-                        },
-                        subtitle = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                val dotColor = when {
-                                    !vm.bridgeWanted -> scheme.outline
-                                    vm.snapshot.connected -> scheme.primary
-                                    else -> scheme.tertiary
-                                }
-                                Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
-                                Spacer(Modifier.width(7.dp))
-                                Text(
-                                    subtitleFor(res, vm),
-                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                                    color = scheme.onSurfaceVariant,
-                                )
-                            }
-                        },
-                        actions = {
-                            IconButton(onClick = { vm.showSettings = true }) {
-                                Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.settings))
-                            }
-                        },
-                        scrollBehavior = scroll,
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = scheme.background,
-                            scrolledContainerColor = scheme.surfaceContainer,
-                        ),
+                        }
+                    }
+                    val brand: @Composable () -> Unit = {
+                        Image(painterResource(R.drawable.uzel_mark), null,
+                            Modifier.padding(start = 12.dp, end = 4.dp).size(34.dp))
+                    }
+                    val settings: @Composable () -> Unit = {
+                        IconButton(onClick = { vm.showSettings = true }) {
+                            Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.settings))
+                        }
+                    }
+                    val colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = scheme.background, scrolledContainerColor = scheme.surfaceContainer,
                     )
+                    if (compactPhone()) {
+                        TopAppBar(
+                            navigationIcon = brand,
+                            title = { Column { title(); subtitle() } },
+                            actions = { settings() },
+                            colors = colors,
+                        )
+                    } else {
+                        LargeFlexibleTopAppBar(
+                            navigationIcon = brand,
+                            title = title,
+                            subtitle = subtitle,
+                            actions = { settings() },
+                            scrollBehavior = scroll,
+                            colors = colors,
+                        )
+                    }
                     HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.65f))
                 }
             },
             bottomBar = {
-                if (!wide) {
+                if (!wide && vm.configured) {
                     Column {
                         HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.65f))
                         ShortNavigationBar(containerColor = scheme.surfaceContainer) {
@@ -194,7 +237,10 @@ fun UzelApp(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Unit)
                                     selected = vm.tab == spec.tab,
                                     onClick = { vm.tab = spec.tab },
                                     icon = { TabIcon(vm, spec) },
-                                    label = { Text(stringResource(spec.title)) },
+                                    label = {
+                                        Text(stringResource(spec.title), maxLines = 1,
+                                            autoSize = TextAutoSize.StepBased(8.sp, 12.sp, 0.5.sp))
+                                    },
                                 )
                             }
                         }
@@ -230,12 +276,13 @@ fun UzelApp(vm: AppViewModel, onStart: () -> Unit, openIntent: (Intent) -> Unit)
 private fun subtitleFor(res: Resources, vm: AppViewModel): String = when (vm.tab) {
     Tab.HOME -> when {
         !vm.bridgeWanted -> res.getString(R.string.sub_bridge_off)
+        vm.snapshot.waitingForBluetooth -> res.getString(R.string.state_radio_off)
         vm.snapshot.connected -> res.getString(R.string.state_connected)
         else -> res.getString(R.string.state_disconnected)
     }
     Tab.DAY -> vm.day.value?.let {
-        res.getString(R.string.sub_day, res.count(R.plurals.conversations, it.conversations.size), it.speech)
-    } ?: res.getString(R.string.loading)
+        res.getString(R.string.sub_day, res.count(R.plurals.conversations, it.conversations.count { c -> c.status == "closed" }), it.speech)
+    } ?: res.getString(if (vm.day.error != null) R.string.not_loaded else R.string.loading)
     Tab.TAILS -> tailsSubtitle(res, vm)
     Tab.NOTES -> notesCount(res, vm.notes.size)
     Tab.SEARCH -> res.getString(R.string.sub_search)

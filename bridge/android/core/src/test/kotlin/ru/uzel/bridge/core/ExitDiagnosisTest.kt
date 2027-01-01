@@ -9,6 +9,20 @@ import org.junit.Test
 class ExitDiagnosisTest {
 
     @Test
+    fun `остановка до ручного включения не прерывала запись`() {
+        val old = ExitDiagnosis.classify(ExitDiagnosis.REASON_OTHER, "[KILL UID] REQUEST_INSTALL_PACKAGES changed")
+        assertFalse(ExitDiagnosis.alert(old, 150, 100, true, sinceMs = 200))
+        assertFalse(ExitDiagnosis.alert(ExitKind.FORCED, 200, 100, true, sinceMs = 200))
+    }
+
+    @Test
+    fun `сторож сохраняет предупреждение о реальном прерывании`() {
+        assertTrue(ExitDiagnosis.alert(ExitKind.FORCED, 210, 100, true, sinceMs = 200))
+        assertFalse(ExitDiagnosis.alert(ExitKind.FORCED, 210, 210, true, sinceMs = 200))
+        assertFalse(ExitDiagnosis.alert(ExitKind.FORCED, 210, 100, false, sinceMs = 200))
+    }
+
+    @Test
     fun `принудительные остановки`() {
         // Описание — как могла бы написать ColorOS; само поведение исследуется на устройстве.
         assertEquals(ExitKind.FORCED, ExitDiagnosis.classify(ExitDiagnosis.REASON_USER_REQUESTED, "stop ru.uzel.bridge due to highpower: not in recent"))

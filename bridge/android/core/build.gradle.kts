@@ -32,6 +32,9 @@ if (isWindows && projectPathHasNonAscii && !tmpRoot.isNullOrBlank() && tmpRoot.a
 dependencies {
     // org.json на телефоне встроен в Android; на JVM — для компиляции и тестов.
     compileOnly("org.json:json:20240303")
+    // Системный Ed25519 есть не на каждом Android. Формат подписи и ключ издателя прежние.
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
+    implementation("androidx.annotation:annotation-jvm:1.9.1")
     testImplementation("org.json:json:20240303")
     testImplementation("junit:junit:4.13.2")
 }

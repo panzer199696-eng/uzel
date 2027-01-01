@@ -1,6 +1,7 @@
 package ru.uzel.bridge.ui
 
-import android.Manifest
+import ru.uzel.bridge.core.Pairing
+import ru.uzel.bridge.core.normalCallFolder
 import android.content.Intent
 import android.content.res.Resources
 import android.net.Uri
@@ -8,10 +9,12 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -27,14 +31,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.RocketLaunch
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -50,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -66,6 +69,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -90,21 +95,54 @@ import java.time.format.DateTimeFormatter
 @Composable
 fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () -> Unit) {
     val ctx = LocalContext.current
-    val res = ctx.resources
+    val res = LocalResources.current
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf(vm.prefs.coreUrl) }
     var remoteUrl by remember { mutableStateOf(vm.prefs.coreUrlRemote) }
     var uid by remember { mutableStateOf(vm.prefs.uid) }
     var token by remember { mutableStateOf(vm.prefs.apiToken) }
     var showToken by remember { mutableStateOf(false) }
+    var manual by remember { mutableStateOf(false) }
+    var background by remember { mutableStateOf(false) }
+    var firmware by remember { mutableStateOf(false) }
+    val valid = Pairing.validBase(url) && (remoteUrl.isBlank() || Pairing.validBase(remoteUrl))
     var check by remember { mutableStateOf<String?>(null) }
+    val launchQr = qrAction(
+        res.getString(R.string.qr_scan),
+        denied = { check = res.getString(R.string.qr_permission) },
+    ) { raw ->
+        val invite = Pairing.parse(raw)
+        if (invite == null) check = res.getString(R.string.qr_error)
+        else android.app.AlertDialog.Builder(ctx)
+            .setMessage(res.getString(R.string.qr_confirm, invite.address))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                scope.launch {
+                    check = res.getString(R.string.checking)
+                    val key = withContext(Dispatchers.IO) { runCatching { invite.redeem() }.getOrNull() }
+                    if (key == null) check = res.getString(R.string.qr_error)
+                    else {
+                        url = invite.base
+                        remoteUrl = ""
+                        token = key
+                        showToken = false
+                        manual = false
+                        check = res.getString(if (vm.saveConnection(url, "", uid, key)) R.string.qr_ok else R.string.qr_error)
+                    }
+                }
+            }.show()
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.settings)) },
+                title = { Text(stringResource(if (vm.configured) R.string.settings else R.string.app_name)) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.back)) }
+                    if (vm.configured) {
+                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.back)) }
+                    } else {
+                        Image(painterResource(R.drawable.uzel_mark), null, Modifier.padding(start = 12.dp).size(34.dp))
+                    }
                 },
             )
         },
@@ -114,15 +152,50 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                 Modifier.widthIn(max = 640.dp).fillMaxWidth().verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp).padding(bottom = 32.dp),
             ) {
-                SectionHeader(stringResource(R.string.section_connection))
-                Group {
+                if (!vm.configured) {
+                    Text(stringResource(R.string.connect_title),
+                        modifier = Modifier.padding(vertical = 16.dp), style = MaterialTheme.typography.headlineSmall)
+                    Group {
+                        listOf(R.string.connect_help, R.string.connect_pc, R.string.connect_scan).forEachIndexed { index, text ->
+                            Row(Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text((index + 1).toString(), style = MaterialTheme.typography.titleMedium)
+                                    }
+                                }
+                                Text(stringResource(text), style = MaterialTheme.typography.bodyLarge)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                } else {
+                    SectionHeader(stringResource(R.string.section_connection))
+                    Text(stringResource(when (vm.coreOnline) {
+                        true -> R.string.core_answers
+                        false -> R.string.core_unavailable
+                        null -> R.string.checking
+                    }), style = MaterialTheme.typography.bodyMedium)
+                }
+                Button(enabled = !vm.sendingSaved, onClick = launchQr, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.qr_scan))
+                }
+                TextButton(onClick = { manual = !manual; showToken = false; check = null }) {
+                    Text(stringResource(if (manual) R.string.hide_options else R.string.manual_connection))
+                }
+                if (manual) Group {
                     OutlinedTextField(
-                        url, { url = it }, label = { Text(stringResource(R.string.core_address)) },
+                        url, { url = it; check = null }, label = { Text(stringResource(R.string.core_address)) },
                         singleLine = true, modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     )
                     OutlinedTextField(
-                        remoteUrl, { remoteUrl = it }, label = { Text(stringResource(R.string.core_address_remote)) },
+                        remoteUrl, { remoteUrl = it; check = null }, label = { Text(stringResource(R.string.core_address_remote)) },
                         supportingText = { Text(stringResource(R.string.core_address_remote_hint)) },
                         singleLine = true, modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -139,11 +212,14 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                         },
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Button(onClick = {
-                            vm.saveConnection(url, remoteUrl, uid, token)
-                            check = res.getString(R.string.saved)
+                        Button(enabled = valid && !vm.sendingSaved, onClick = {
+                            if (vm.saveConnection(url, remoteUrl, uid, token)) {
+                                manual = false
+                                showToken = false
+                                check = res.getString(R.string.saved)
+                            }
                         }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.save)) }
-                        FilledTonalButton(onClick = {
+                        FilledTonalButton(enabled = valid, onClick = {
                             check = res.getString(R.string.checking)
                             scope.launch {
                                 // Оба адреса проверяются по отдельности: видно, какой именно молчит.
@@ -162,14 +238,24 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                                 )
                             }
                         }, shapes = ButtonDefaults.shapes()) { Text(stringResource(R.string.check)) }
-                        check?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
+                    if (!valid) Text(stringResource(R.string.invalid_address), style = MaterialTheme.typography.bodySmall)
+                }
+                check?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (!vm.configured) {
+                    Text(stringResource(R.string.connect_privacy), style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 16.dp))
+                    TextButton(onClick = onBack) { Text(stringResource(R.string.offline_notes)) }
+                    return@Column
                 }
 
                 CallsSection(vm, openIntent)
 
                 SectionHeader(stringResource(R.string.section_background))
-                Group {
+                FilledTonalButton(onClick = { background = !background }) {
+                    Text(stringResource(if (background) R.string.hide_options else R.string.background_help))
+                }
+                if (background) Group {
                     vm.lastExit?.let { e ->
                         CheckRow(
                             icon = Icons.Rounded.History,
@@ -224,15 +310,20 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                     val notif = Keepalive.canPostNotifications(ctx)
                     CheckRow(
                         icon = Icons.Rounded.NotificationsOff,
-                        ok = !notif,
+                        ok = notif,
                         title = stringResource(if (notif) R.string.notif_allowed else R.string.notif_off),
                         text = stringResource(if (notif) R.string.notif_allowed_text else R.string.notif_off_text),
                         action = stringResource(R.string.notifications) to { openIntent(Keepalive.notificationSettingsIntent(ctx)) },
                     )
                 }
 
-                SectionHeader(stringResource(R.string.section_firmware))
-                Group {
+                SectionHeader(stringResource(R.string.section_application_update))
+                Group { ApplicationUpdate(openIntent, vm.bridgeWanted || vm.sendingSaved || vm.firmwareBusy) }
+
+                TextButton(onClick = { firmware = !firmware }, enabled = !vm.firmwareBusy) {
+                    Text(stringResource(if (firmware) R.string.hide_options else R.string.section_firmware))
+                }
+                if (firmware || vm.firmwareBusy) Group {
                     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                         if (uri != null) vm.updateFirmware(uri)
                     }
@@ -265,7 +356,7 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
                                 selected = vm.themeMode == i,
                                 onClick = { vm.setTheme(i) },
                                 shape = SegmentedButtonDefaults.itemShape(i, 3),
-                            ) { Text(label, maxLines = 1) }
+                            ) { Text(label) }
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -300,7 +391,8 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
 
                 Spacer(Modifier.height(24.dp))
                 Text(
-                    stringResource(R.string.about, BuildConfig.VERSION_NAME),
+                    stringResource(R.string.about, BuildConfig.VERSION_NAME) +
+                        (vm.coreStatus?.version?.let { "\n" + stringResource(R.string.core_version, it) } ?: ""),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -318,7 +410,7 @@ fun SettingsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit, onBack: () ->
 @Composable
 private fun CallsSection(vm: AppViewModel, openIntent: (Intent) -> Unit) {
     val ctx = LocalContext.current
-    val res = ctx.resources
+    val res = LocalResources.current
     LaunchedEffect(Unit) { vm.refreshCallsStats() }
     var denied by remember { mutableStateOf(false) }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -340,12 +432,7 @@ private fun CallsSection(vm: AppViewModel, openIntent: (Intent) -> Unit) {
                     if (!on) {
                         vm.disableCalls()
                     } else {
-                        val need = CallsSync.missing(ctx) +
-                            if (Build.VERSION.SDK_INT >= 33 && !Keepalive.canPostNotifications(ctx)) {
-                                listOf(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                emptyList()
-                            }
+                        val need = CallsSync.missing(ctx)
                         if (need.isEmpty()) vm.enableCalls(true) else ask.launch(need.toTypedArray())
                     }
                 },
@@ -377,33 +464,57 @@ private fun CallsSection(vm: AppViewModel, openIntent: (Intent) -> Unit) {
         }
 
         val st = vm.callsStats
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            StatTile(Icons.Rounded.CloudUpload, st.sent.toString(), stringResource(R.string.calls_sent), Modifier.weight(1f))
-            StatTile(Icons.Rounded.Schedule, st.waiting.toString(), stringResource(R.string.calls_waiting), Modifier.weight(1f))
-            StatTile(
-                Icons.Rounded.ErrorOutline, st.errors.toString(), stringResource(R.string.calls_errors), Modifier.weight(1f),
-                accent = if (st.errors > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-            )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            for ((label, count) in listOf(
+                R.string.calls_sent to st.sent, R.string.calls_waiting to st.waiting, R.string.calls_errors to st.errors,
+            )) {
+                val error = label == R.string.calls_errors && count > 0
+                Text(
+                    stringResource(label) + " " + count,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
+            }
         }
 
+        val valid = normalCallFolder(vm.callsFolder) != null
+        val edited = vm.callsFolder != vm.prefs.callsFolder
         OutlinedTextField(
-            vm.callsFolder, vm::editCallsFolder,
+            vm.callsFolder, vm::editCallsFolder, isError = !valid,
             label = { Text(stringResource(R.string.calls_folder)) },
-            supportingText = { Text(stringResource(R.string.calls_folder_hint)) },
+            supportingText = {
+                Text(stringResource(if (valid) R.string.calls_folder_hint else R.string.calls_folder_invalid))
+            },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            FilledTonalButton(onClick = vm::syncCalls, enabled = !vm.callsSyncing, shapes = ButtonDefaults.shapes()) {
-                Text(stringResource(R.string.calls_sync_now))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            FilledTonalButton(
+                onClick = vm::applyCallsFolder, enabled = valid && !vm.callsSyncing, shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(if (edited) R.string.calls_folder_apply else R.string.calls_sync_now))
             }
-            val checked = st.checkedAt
-            Text(
-                if (vm.callsSyncing) stringResource(R.string.checking)
-                else if (checked > 0) stringResource(R.string.calls_checked, agoText(res, checked))
-                else "",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (edited) {
+                TextButton(onClick = { vm.editCallsFolder(vm.prefs.callsFolder) }) {
+                    Text(stringResource(R.string.calls_folder_reset))
+                }
+            } else {
+                val checked = st.checkedAt
+                Text(
+                    if (vm.callsSyncing) stringResource(R.string.checking)
+                    else if (checked > 0) stringResource(R.string.calls_checked, agoText(res, checked))
+                    else "",
+                    modifier = Modifier.padding(vertical = 14.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

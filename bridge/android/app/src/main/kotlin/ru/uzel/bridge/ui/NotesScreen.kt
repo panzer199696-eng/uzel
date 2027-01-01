@@ -38,6 +38,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -120,6 +122,13 @@ fun NotesScreen(vm: AppViewModel) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 4.dp, top = 6.dp, end = 64.dp),
             )
+        }
+        if (!vm.configured) {
+            item {
+                FilledTonalButton(onClick = { vm.showSettings = true }) {
+                    Text(stringResource(R.string.connect_offline))
+                }
+            }
         }
         if (vm.notes.isEmpty()) {
             item {
@@ -202,7 +211,7 @@ private fun NoteCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     val ctx = LocalContext.current
-    val res = ctx.resources
+    val res = LocalResources.current
     var menu by remember { mutableStateOf(false) }
     val momentInk = if (note.pinned) scheme.primary else scheme.tertiary
     val borderColor = when {
@@ -334,7 +343,7 @@ private fun NoteCard(
 @Composable
 private fun EditDialog(note: Note, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     var text by remember { mutableStateOf(note.text) }
-    val res = LocalContext.current.resources
+    val res = LocalResources.current
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {

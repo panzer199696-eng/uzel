@@ -49,6 +49,6 @@ object ExitDiagnosis {
     }
 
     /** Красная карточка: принудительная остановка, ещё не виденная, при включённом мосте. */
-    fun alert(kind: ExitKind, atMs: Long, ackedAtMs: Long, bridgeWanted: Boolean): Boolean =
-        kind == ExitKind.FORCED && bridgeWanted && atMs > ackedAtMs
+    fun alert(kind: ExitKind, atMs: Long, ackedAtMs: Long, bridgeWanted: Boolean, sinceMs: Long = 0L): Boolean =
+        kind == ExitKind.FORCED && bridgeWanted && atMs > ackedAtMs && atMs > sinceMs
 }

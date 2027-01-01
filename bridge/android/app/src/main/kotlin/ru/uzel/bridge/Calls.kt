@@ -8,13 +8,14 @@ import android.os.Build
 import android.provider.CallLog
 import android.provider.MediaStore
 import android.util.Log
+import ru.uzel.bridge.core.CallMedia
+import ru.uzel.bridge.core.CallMediaIndex
+import ru.uzel.bridge.core.normalCallFolder
 import ru.uzel.bridge.core.CallJournal
 import ru.uzel.bridge.core.CallLedger
 import ru.uzel.bridge.core.CallLogEntry
 import ru.uzel.bridge.core.CallSendResult
 import ru.uzel.bridge.core.CallType
-import ru.uzel.bridge.core.CoreClient
-import ru.uzel.bridge.core.CoreRoute
 import ru.uzel.bridge.core.Recording
 import ru.uzel.bridge.core.StabilityTracker
 import ru.uzel.bridge.core.planCalls
@@ -26,8 +27,8 @@ import java.time.ZoneId
  * Android: MediaStore, журнал вызовов, разрешения. Что и когда отправлять,
  * решает `planCalls` из `:core`.
  *
- * Запускается службой раз в минуту и при открытии приложения; два прохода
- * одновременно не идут.
+ * Запускается при изменении файлов, по резервному таймеру или из приложения.
+ * Два прохода одновременно не идут.
  */
 object CallsSync {
 
@@ -36,6 +37,7 @@ object CallsSync {
 
     /** Помнит размеры файлов между проходами — «дописан ли файл». */
     private val tracker = StabilityTracker()
+    private val index = CallMediaIndex()
 
     /** Аудио других приложений и журнал вызовов. Спрашиваются только при включении функции. */
     fun permissions(): List<String> = buildList {
@@ -62,33 +64,48 @@ object CallsSync {
         return day.atStartOfDay(zone).toInstant().toEpochMilli()
     }
 
-    /** Один проход. Сеть — значит, только не на главном потоке. */
+    /** Возвращает true только когда нужно повторно проверить, что диктофон закончил запись. */
     @Synchronized
-    fun runOnce(context: Context) {
+    fun runOnce(context: Context, active: () -> Boolean = { true }): Boolean {
         val prefs = Prefs(context)
-        if (!prefs.callsEnabled || missing(context).isNotEmpty()) return
-        val now = System.currentTimeMillis()
-        val since = sinceMs(prefs)
-        val journal = journal(context)
+        if (!active() || !prefs.callsEnabled || prefs.coreUrl.isBlank() || missing(context).isNotEmpty()) return false
+        val folder = normalCallFolder(prefs.callsFolder) ?: return false
+        val enabledAt = prefs.callsEnabledAt
+        val range = prefs.callsRange
+        val address = prefs.coreUrl
+        val alternate = prefs.coreUrlRemote
+        val uid = prefs.uid
+        val token = prefs.apiToken
+        fun current() = active() && prefs.callsEnabled && prefs.callsEnabledAt == enabledAt &&
+            prefs.callsRange == range && normalCallFolder(prefs.callsFolder) == folder &&
+            prefs.coreUrl == address && prefs.uid == uid && prefs.apiToken == token &&
+            prefs.coreUrlRemote == alternate
+
         try {
-            val recordings = readRecordings(context, prefs.callsFolder, since - DAY_MS)
-            val log = readCallLog(context, since - DAY_MS)
+            val since = sinceMs(prefs)
+            val journal = journal(context)
+            val recordings = readRecordings(context, folder, since - DAY_MS, journal, ::current)
+            if (!current()) return false
+            // Старые подтверждённые файлы не требуют нового запроса журнала вызовов.
+            val log = if (recordings.isEmpty()) emptyList() else readCallLog(context, since - DAY_MS)
+            val now = System.currentTimeMillis()
             val plan = planCalls(recordings, since, journal, tracker, log, now)
-            // Карточка звонка в «Дне» — с момента, как запись дописана, ещё до доставки (D2).
-            ledger(context).record(plan.found.map { it.meta to it.recording.fileName })
-            // Сколько из «ждущих» за проход ушло: отправлено или перешло в ошибки.
+            var recheck = plan.recheck
             var left = 0
             if (plan.ready.isNotEmpty()) {
-                val client = CoreClient(
-                    prefs.coreUrl, prefs.uid, token = prefs.apiToken,
-                    // Запись звонка — не фрагмент в 5 с: читать ответ дольше.
-                    readTimeoutMs = 60_000,
-                    route = CoreRoute.shared(prefs.coreUrl, prefs.coreUrlRemote),
-                )
+                val client = prefs.uploadClient(readTimeoutMs = 60_000)
                 for (up in plan.ready) {
+                    if (!current() || missing(context).isNotEmpty()) break
                     val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, up.recording.key.toLong())
+                    // За время отправки предыдущих записей этот файл мог измениться.
+                    if (actualSize(context, uri) != up.recording.size) {
+                        tracker.forget(up.recording.key)
+                        recheck = true
+                        continue
+                    }
                     val result = client.sendCall(up.meta, up.recording.size) {
-                        context.contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException(uri.toString())
+                        if (!current()) throw java.io.IOException("Синхронизация остановлена")
+                        context.contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException()
                     }
                     if (!journal.hasError(up.meta.callId)) left++
                     when {
@@ -97,41 +114,51 @@ object CallsSync {
                                 up.meta.callId, up.recording.fileName,
                                 if (result == CallSendResult.MUTED) CallJournal.MUTED else CallJournal.SENT,
                             )
+                            tracker.forget(up.recording.key)
                         }
                         else -> journal.markFailed(up.meta.callId, up.recording.fileName, result.name, permanent = !result.retry)
                     }
-                    // Ядро недоступно — остальные подождут следующего прохода.
                     if (result == CallSendResult.FAILED) break
                 }
             }
+            // При 204 ни имени, ни номера, ни карточки в «Дне». Чистим и старые карточки.
+            val hidden = journal.mutedIds()
             val counts = journal.counts()
-            prefs.callsSent = counts.sent
-            prefs.callsErrors = counts.errors
-            prefs.callsWaiting = (plan.waiting - left).coerceAtLeast(0)
-            prefs.callsCheckedAt = now
+            ledger(context).record(plan.found.map { it.meta to it.recording.fileName }, hidden)
+            if (!current()) return false
+            prefs.setCallCounts(counts.sent - hidden.size, (plan.waiting - left).coerceAtLeast(0), counts.errors, now)
+            return recheck
         } catch (e: Exception) {
-            // SecurityException (отозвали разрешение), сбой провайдера — до следующего прохода.
-            Log.w(TAG, "проход синхронизации звонков: $e")
+            // В исключении провайдера может оказаться имя файла.
+            Log.w(TAG, "Проход синхронизации звонков отложен: " + e.javaClass.simpleName)
+            return false
         }
     }
 
-    /**
-     * Аудио из MediaStore, чей путь содержит [folder], добавленное не раньше [fromMs].
-     * Размер — настоящий, из дескриптора: столбец SIZE у растущего файла может отставать.
-     */
-    fun readRecordings(context: Context, folder: String, fromMs: Long): List<Recording> {
+    private fun actualSize(context: Context, uri: android.net.Uri): Long? = try {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Метаданные MediaStore нужны для отбора. Для нового звука проверяем размер по дескриптору. */
+    private fun readRecordings(
+        context: Context, folder: String, fromMs: Long, journal: CallJournal, active: () -> Boolean,
+    ): List<Recording> {
         val pathColumn = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else MediaStore.MediaColumns.DATA
-        val projection = arrayOf(
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.DATE_ADDED,
-            pathColumn,
-        )
+        val projection = buildList {
+            add(MediaStore.MediaColumns._ID)
+            add(MediaStore.MediaColumns.DISPLAY_NAME)
+            add(MediaStore.MediaColumns.DATE_ADDED)
+            add(pathColumn)
+            add(MediaStore.MediaColumns.SIZE)
+            add(MediaStore.MediaColumns.DATE_MODIFIED)
+            if (Build.VERSION.SDK_INT >= 29) add(MediaStore.MediaColumns.IS_PENDING)
+        }.toTypedArray()
         val like = "%" + folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         val out = ArrayList<Recording>()
         context.contentResolver.query(
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-            projection,
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection,
             "$pathColumn LIKE ? ESCAPE '\\' AND ${MediaStore.MediaColumns.DATE_ADDED} >= ?",
             arrayOf(like, (fromMs / 1000).toString()),
             "${MediaStore.MediaColumns.DATE_ADDED} ASC",
@@ -139,14 +166,17 @@ object CallsSync {
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 val name = c.getString(1) ?: continue
-                val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
-                val size = try {
-                    context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: continue
-                } catch (e: Exception) {
-                    continue
+                val path = c.getString(3) ?: continue
+                val directory = if (Build.VERSION.SDK_INT >= 29) path else path.substringBeforeLast('/', "")
+                val media = CallMedia(
+                    id.toString(), directory, name, c.getLong(4), c.getLong(2) * 1000, c.getLong(5) * 1000,
+                    Build.VERSION.SDK_INT >= 29 && c.getInt(6) != 0,
+                )
+                val recording = index.inspect(media, folder, fromMs, journal) {
+                    if (active()) actualSize(context, ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id))
+                    else null
                 }
-                if (size <= 0) continue
-                out.add(Recording(id.toString(), name, size, c.getLong(2) * 1000))
+                if (recording != null) out.add(recording)
             }
         }
         return out

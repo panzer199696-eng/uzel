@@ -4,9 +4,7 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * Снимок состояния моста, который служба пишет на диск раз в пару секунд,
- * а экран читает. Через файл, а не через память: служба может жить в своём
- * процессе, и экран не должен от неё зависеть, чтобы показать цифры.
+ * Живое состояние моста. В файл попадают контрольные снимки для диагностики.
  */
 data class BridgeSnapshot(
     val running: Boolean = false,
@@ -26,14 +24,24 @@ data class BridgeSnapshot(
     val lastSentAt: Long = 0,
     /** Когда снимок записан (мс) — по нему видно, жива ли служба. */
     val writtenAt: Long = 0,
+    val interruptedAt: Long = 0,
+    val bluetoothUnavailable: Boolean = false,
+    val interruptions: Int = 0,
 ) {
+    /** После обрыва неизвестно, сколько звука не дошло от кулона до телефона. */
+    val showLossPercent: Boolean
+        get() = interruptions == 0 && interruptedAt == 0L && (packets > 0 || lost > 0)
+
+    val waitingForBluetooth: Boolean
+        get() = running && !connected && bluetoothUnavailable
+
     /** Доля потерянных пакетов, 0..1. */
     val lossRatio: Double
         get() = if (packets + lost == 0) 0.0 else lost.toDouble() / (packets + lost)
 
     /** Служба писала снимок недавно — значит, она жива. */
     fun isFresh(now: Long, maxAgeMs: Long = 15_000): Boolean =
-        running && now - writtenAt <= maxAgeMs
+        running && now - writtenAt in -2_000L..maxAgeMs
 
     fun toJson(): String = JSONObject()
         .put("running", running)
@@ -49,6 +57,9 @@ data class BridgeSnapshot(
         .put("started_at", startedAt)
         .put("last_sent_at", lastSentAt)
         .put("written_at", writtenAt)
+        .put("interrupted_at", interruptedAt)
+        .put("interruptions", interruptions)
+        .put("bluetooth_unavailable", bluetoothUnavailable)
         .toString()
 
     fun writeTo(file: File) {
@@ -78,6 +89,9 @@ data class BridgeSnapshot(
                 startedAt = o.optLong("started_at"),
                 lastSentAt = o.optLong("last_sent_at"),
                 writtenAt = o.optLong("written_at"),
+                interruptedAt = o.optLong("interrupted_at"),
+                interruptions = o.optInt("interruptions").coerceAtLeast(0),
+                bluetoothUnavailable = o.optBoolean("bluetooth_unavailable"),
             )
         }
 

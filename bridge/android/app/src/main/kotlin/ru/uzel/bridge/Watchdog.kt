@@ -8,7 +8,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
-import ru.uzel.bridge.core.BridgeSnapshot
 import java.io.File
 
 /**
@@ -49,23 +48,23 @@ object Watchdog {
     }
 
     /**
-     * Служба жива, если работает в этом процессе и недавно писала снимок.
+     * Служба жива, если работает в этом процессе и недавно обновляла снимок.
      * Одного снимка мало: сразу после гибели процесса файл ещё свежий, и сторож
      * (обновление приложения, открытие экрана) решал «жива» и не поднимал её —
      * мост молчал до следующего будильника, до пяти минут (10.11.2026).
      */
-    fun serviceAlive(context: Context): Boolean =
+    fun serviceAlive(): Boolean =
         RecorderService.alive &&
-            BridgeSnapshot.readFrom(snapshotFile(context)).isFresh(System.currentTimeMillis())
+            RecorderService.currentSnapshot?.isFresh(System.currentTimeMillis()) == true
 
     fun snapshotFile(context: Context) = File(context.filesDir, "bridge-state.json")
 
     /** Поднять службу, если должна работать и не работает. */
     fun ensureRunning(context: Context, reason: String, fromBackground: Boolean = false) {
         val prefs = Prefs(context)
-        if (!prefs.autoStart) return
+        if (!prefs.autoStart || prefs.coreUrl.isBlank()) return
         schedule(context)
-        if (serviceAlive(context)) return
+        if (serviceAlive()) return
         Log.i(TAG, "служба не отвечает — поднимаю ($reason)")
         try {
             RecorderService.start(context)

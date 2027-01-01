@@ -107,6 +107,30 @@ class DiskSpoolTest {
     }
 
     @Test
+    fun missingBodyDoesNotBlockLaterAudio() {
+        val spool = DiskSpool(dir)
+        val first = spool.add(byteArrayOf(1))
+        val next = spool.add(byteArrayOf(2, 3))
+        first.path.delete()
+        assertEquals(next.path, spool.pending(1).single().path)
+        assertEquals(1, spool.count())
+        assertEquals(2L, spool.totalBytes())
+        assertEquals(1, DiskSpool(dir).count())
+    }
+
+    @Test
+    fun repeatedDropAndRestartAreSafe() {
+        val spool = DiskSpool(dir)
+        val first = spool.add(byteArrayOf(1, 2, 3))
+        spool.add(byteArrayOf(4))
+        spool.drop(first)
+        spool.drop(first)
+        assertEquals(1, spool.count())
+        assertEquals(1L, spool.totalBytes())
+        assertEquals(1L, DiskSpool(dir).totalBytes())
+    }
+
+    @Test
     fun seqContinuesAcrossInstances() {
         val first = DiskSpool(dir)
         first.add(ByteArray(4))

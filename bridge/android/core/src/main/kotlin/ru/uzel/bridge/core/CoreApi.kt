@@ -21,6 +21,7 @@ data class ConversationCard(
     val utterances: Int,
     val facts: Int,
     val tasks: Int,
+    val source: String = "pendant",
 )
 
 data class TaskItem(
@@ -46,7 +47,13 @@ data class DayFeed(
     val facts: List<FactItem>,
     val speech: String,
     val error: String?,
+    val latest: String? = null,
+    val agent: String? = null,
+    val freshText: Boolean = false,
 )
+
+data class RecentSpeech(val lines: List<SpeechLine>, val pending: Int, val truncated: Boolean)
+data class SpeechLine(val id: Long, val started: String, val text: String, val call: Boolean)
 
 data class Utterance(
     val id: Long,
@@ -192,6 +199,9 @@ class CoreApi(
     fun day(date: String? = null): ApiResult<DayFeed> =
         get("/ui/api/day" + (date?.let { "?date=" + enc(it) } ?: "")).map(::parseDay)
 
+    fun recentSpeech(): ApiResult<RecentSpeech> =
+        get("/ui/api/live?with_utterances=true").map(::parseRecentSpeech)
+
     fun conversation(id: Long, withUtterances: Boolean): ApiResult<ConversationDetail> =
         get("/ui/api/conversation/$id?with_utterances=$withUtterances").map(::parseConversation)
 
@@ -262,27 +272,31 @@ class CoreApi(
     /** `null` — до адреса не достучались (тогда дорога пробует другой). */
     private fun requestTo(base: String, method: String, path: String, json: String?): ApiResult<String>? {
         return try {
-            val conn = URL(base + path).openConnection() as HttpURLConnection
-            conn.connectTimeout = timeoutMs
-            conn.readTimeout = timeoutMs
-            conn.requestMethod = method
-            if (!token.isNullOrBlank()) conn.setRequestProperty("Authorization", "Bearer $token")
-            if (method == "POST") {
-                val bytes = json?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
-                conn.doOutput = true
-                if (json != null) conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.setFixedLengthStreamingMode(bytes.size)
-                conn.outputStream.use { it.write(bytes) }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
-            conn.disconnect()
-            when {
-                code in 200..299 -> ApiResult.Ok(body)
-                code == 401 -> ApiResult.Fail(FailReason.UNAUTHORIZED, code)
-                code == 404 -> ApiResult.Fail(FailReason.NOT_FOUND, code, body)
-                else -> ApiResult.Fail(FailReason.HTTP_ERROR, code, body)
+            val conn = Pairing.open(base + path)
+            try {
+                conn.connectTimeout = timeoutMs
+                conn.readTimeout = timeoutMs
+                conn.requestMethod = method
+                conn.useCaches = false
+                if (!token.isNullOrBlank()) conn.setRequestProperty("Authorization", "Bearer $token")
+                if (method == "POST") {
+                    val bytes = json?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
+                    conn.doOutput = true
+                    if (json != null) conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    conn.setFixedLengthStreamingMode(bytes.size)
+                    conn.outputStream.use { it.write(bytes) }
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+                when {
+                    code in 200..299 -> ApiResult.Ok(body)
+                    code == 401 -> ApiResult.Fail(FailReason.UNAUTHORIZED, code)
+                    code == 404 -> ApiResult.Fail(FailReason.NOT_FOUND, code, body)
+                    else -> ApiResult.Fail(FailReason.HTTP_ERROR, code, body)
+                }
+            } finally {
+                conn.disconnect()
             }
         } catch (e: Exception) {
             null
@@ -341,6 +355,7 @@ fun parseCard(o: JSONObject) = ConversationCard(
     utterances = o.optInt("utterances"),
     facts = o.optInt("facts"),
     tasks = o.optInt("tasks"),
+    source = o.str("source") ?: "pendant",
 )
 
 fun parseTask(o: JSONObject) = TaskItem(
@@ -367,8 +382,23 @@ fun parseDay(body: String): DayFeed {
         tasks = o.optJSONArray("tasks").objects().map(::parseTask),
         facts = o.optJSONArray("facts").objects().map(::parseFact),
         speech = o.optJSONObject("totals")?.str("speech") ?: "",
+        latest = o.str("latest"),
+        agent = o.str("agent"),
+        freshText = o.optBoolean("fresh_text"),
         error = o.str("error"),
     )
+}
+
+fun parseRecentSpeech(body: String): RecentSpeech {
+    val o = JSONObject(body)
+    val raw = o.getJSONArray("transcript").objects()
+    val lines = raw.asSequence()
+        .filterNot { it.optBoolean("is_private") || it.str("text").isNullOrBlank() }
+        .take(60)
+        .map { SpeechLine(it.getLong("id"), it.str("started").orEmpty(), it.getString("text"), it.str("source") == "call") }
+        .distinctBy { it.id }
+        .toList()
+    return RecentSpeech(lines, o.optInt("pending").coerceAtLeast(0), o.optBoolean("truncated") || raw.size > 60)
 }
 
 fun parseConversation(body: String): ConversationDetail {

@@ -14,14 +14,19 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelUuid
 import ru.uzel.bridge.core.OmiPacket
+import androidx.core.content.ContextCompat
 import ru.uzel.bridge.core.PacketTracker
+import ru.uzel.bridge.core.PendantDiscovery
 import ru.uzel.bridge.core.parsePacket
 import java.util.UUID
 
@@ -93,8 +98,8 @@ class BleClient(
             21 to "Opus 16 кГц (FEC)",
         )
 
-        private const val RECONNECT_MIN_MS = 1_000L
-        private const val RECONNECT_MAX_MS = 30_000L
+        private const val CONNECT_TIMEOUT_MS = 30_000L
+        private const val SUBSCRIBE_TIMEOUT_MS = 60_000L
     }
 
     private val tracker = PacketTracker()
@@ -102,7 +107,11 @@ class BleClient(
     @Volatile private var wantRunning = false
     @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var scanning = false
-    private var reconnectDelayMs = RECONNECT_MIN_MS
+    private val discovery = PendantDiscovery()
+    @Volatile var bluetoothUnavailable = false
+        private set
+    @Volatile private var watchingRadio = false
+    @Volatile private var pendingAudio: BluetoothGatt? = null
 
     /** BLE-операции сериализуются на собственном потоке. */
     private val thread = HandlerThread("uzel-ble").apply { start() }
@@ -110,6 +119,26 @@ class BleClient(
 
     private val adapter: BluetoothAdapter?
         get() = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+
+    private val retryScan = Runnable { scanInternal() }
+    private val endScan = Runnable { connectKnownIfNotFound() }
+    private val connectTimeout = Runnable {
+        if (wantRunning && gatt != null) {
+            listener.onLog("кулон не подтвердил подключение или подписку")
+            closeGatt()
+            listener.onConnectionState(false)
+            scheduleReconnect()
+        }
+    }
+
+    private val radioReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            // Состояние берём у адаптера, а не из полей внешнего сообщения.
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED && wantRunning) {
+                handler.post { scanInternal() }
+            }
+        }
+    }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -119,47 +148,75 @@ class BleClient(
             val byName = name != null && DEVICE_NAME_HINTS.any {
                 name.contains(it, ignoreCase = true)
             }
-            if (hasService || byName) {
+            if (hasService || byName) handler.post {
+                if (!wantRunning || !scanning || gatt != null) return@post
                 stopScanInternal()
                 connectInternal(result.device)
             }
         }
 
         override fun onScanFailed(errorCode: Int) {
-            scanning = false
-            listener.onLog("скан не запустился, код $errorCode")
-            scheduleReconnect()
+            handler.post {
+                if (!wantRunning || !scanning || gatt != null) return@post
+                stopScanInternal()
+                listener.onLog("скан не запустился, код $errorCode")
+                scheduleReconnect()
+            }
         }
     }
 
     /** Запускает поиск и подключение к кулону. */
     fun start() {
+        if (wantRunning) return
         wantRunning = true
-        reconnectDelayMs = RECONNECT_MIN_MS
+        discovery.reset()
         if (!hasPermissions()) {
             listener.onLog("нет разрешений на Bluetooth — скан не запущен")
             return
         }
-        handler.post { scanInternal() }
+        watchingRadio = runCatching {
+            ContextCompat.registerReceiver(context, radioReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED)
+        }.isSuccess
+        handler.post(retryScan)
     }
 
     /** Полная остановка: скан, соединение, рабочий поток. */
     fun stop() {
         wantRunning = false
+        if (watchingRadio) runCatching { context.unregisterReceiver(radioReceiver) }
+        watchingRadio = false
         handler.removeCallbacksAndMessages(null)
-        stopScanInternal()
-        closeGatt()
+        handler.post {
+            stopScanInternal()
+            closeGatt()
+        }
         thread.quitSafely()
     }
 
-    /** Статистика приёма с момента последнего переподключения. */
+    /** Сумма за сеанс. Пропуски по номерам определимы внутри одного соединения. */
     fun packetStats(): PacketStats =
         PacketStats(tracker.received, tracker.lost, tracker.lossRatio)
 
     @SuppressLint("MissingPermission")
     private fun scanInternal() {
         if (!wantRunning) return
-        val scanner = adapter?.bluetoothLeScanner
+        handler.removeCallbacks(retryScan)
+        if (!hasPermissions()) return
+        val radio = adapter
+        if (runCatching { radio?.isEnabled }.getOrNull() != true) {
+            val changed = !bluetoothUnavailable || gatt != null
+            bluetoothUnavailable = true
+            stopScanInternal()
+            closeGatt()
+            if (changed) listener.onConnectionState(false)
+            scheduleReconnect()
+            return
+        }
+        if (bluetoothUnavailable) discovery.reset()
+        bluetoothUnavailable = false
+        if (scanning || gatt != null) return
+        val scanner = runCatching { radio?.bluetoothLeScanner }.getOrNull()
         if (scanner == null) {
             listener.onLog("Bluetooth LE недоступен")
             scheduleReconnect()
@@ -172,13 +229,13 @@ class BleClient(
             ScanFilter.Builder().setDeviceName("UZEL").build(),
         )
         val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setScanMode(if (discovery.fast) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_LOW_POWER)
             .build()
         try {
             scanner.startScan(filters, settings, scanCallback)
             scanning = true
             listener.onLog("ищем кулон…")
-            handler.postDelayed({ connectKnownIfNotFound() }, DIRECT_CONNECT_AFTER_MS)
+            handler.postDelayed(endScan, DIRECT_CONNECT_AFTER_MS)
         } catch (e: SecurityException) {
             listener.onLog("скан запрещён: ${e.message}")
         } catch (e: Exception) {
@@ -197,19 +254,20 @@ class BleClient(
     @SuppressLint("MissingPermission")
     private fun connectKnownIfNotFound() {
         if (!wantRunning || !scanning || gatt != null) return
-        val address = Prefs(context).pendantAddress ?: return
-        val device = try {
-            adapter?.getRemoteDevice(address)
-        } catch (e: IllegalArgumentException) {
-            null
-        } ?: return
         stopScanInternal()
-        listener.onLog("в эфире кулона нет — подключаюсь напрямую к $address")
+        val address = Prefs(context).pendantAddress
+        val device = address?.let { runCatching { adapter?.getRemoteDevice(it) }.getOrNull() }
+        if (device == null) {
+            scheduleReconnect()
+            return
+        }
+        listener.onLog("подключаюсь к знакомому кулону напрямую")
         connectInternal(device)
     }
 
     @SuppressLint("MissingPermission")
     private fun stopScanInternal() {
+        handler.removeCallbacks(endScan)
         if (!scanning) return
         scanning = false
         try {
@@ -222,40 +280,51 @@ class BleClient(
     /** Пауза перед повторной попыткой удваивается: 1, 2, 4, 8 … максимум 30 с. */
     private fun scheduleReconnect() {
         if (!wantRunning) return
-        val delay = reconnectDelayMs
-        reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(RECONNECT_MAX_MS)
+        handler.removeCallbacks(retryScan)
+        val delay = discovery.nextDelay(bluetoothUnavailable, watchingRadio) ?: return
         listener.onLog("повторная попытка через ${delay / 1000} с")
-        handler.postDelayed({ scanInternal() }, delay)
+        handler.postDelayed(retryScan, delay)
     }
 
     @SuppressLint("MissingPermission")
     private fun connectInternal(device: BluetoothDevice) {
-        listener.onLog("подключаемся к ${device.address}")
-        try {
-            gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-        } catch (e: SecurityException) {
-            listener.onLog("подключение запрещено: ${e.message}")
-            scheduleReconnect()
+        if (!wantRunning || gatt != null || bluetoothUnavailable) return
+        listener.onLog("подключаемся к кулону")
+        gatt = try {
+            device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: Exception) {
+            listener.onLog("подключение не удалось: ${e.javaClass.simpleName}")
+            null
         }
+        if (gatt == null) scheduleReconnect()
+        else handler.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS)
     }
 
     @SuppressLint("MissingPermission")
     private fun closeGatt() {
-        try {
-            gatt?.close()
-        } catch (e: Exception) {
-            // close на уже мёртвом соединении может бросить — не страшно.
-        }
+        handler.removeCallbacks(connectTimeout)
+        val previous = gatt
         gatt = null
+        pendingAudio = null
+        gattOps.clear()
+        runCatching { previous?.close() }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            handler.post { stateChanged(g, status, newState) }
+        }
+
+        @SuppressLint("MissingPermission")
+        private fun stateChanged(g: BluetoothGatt, status: Int, newState: Int) {
+            if (!wantRunning || g !== gatt) return
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     listener.onLog("соединение установлено")
-                    reconnectDelayMs = RECONNECT_MIN_MS
+                    handler.removeCallbacks(connectTimeout)
+                    pendingAudio = g
+                    handler.postDelayed(connectTimeout, SUBSCRIBE_TIMEOUT_MS)
                     // Адрес нужен обновлению прошивки по воздуху (настройки → «Прошивка кулона»).
                     Prefs(context).pendantAddress = g.device.address
                     // Счётчик на кулоне после переподключения начинается заново.
@@ -281,6 +350,7 @@ class BleClient(
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (!wantRunning || g !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 listener.onLog("обнаружение служб не удалось, код $status")
                 g.disconnect()
@@ -320,6 +390,7 @@ class BleClient(
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (!wantRunning || g !== gatt) return
             listener.onLog("MTU $mtu (статус $status)")
             try {
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
@@ -335,6 +406,7 @@ class BleClient(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (!wantRunning || g !== gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 @Suppress("DEPRECATION")
                 handleRead(characteristic.uuid, characteristic.value)
@@ -348,6 +420,7 @@ class BleClient(
             value: ByteArray,
             status: Int,
         ) {
+            if (!wantRunning || g !== gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 handleRead(characteristic.uuid, value)
             }
@@ -360,7 +433,7 @@ class BleClient(
             characteristic: BluetoothGattCharacteristic,
         ) {
             @Suppress("DEPRECATION")
-            handleChanged(characteristic.uuid, characteristic.value)
+            if (wantRunning && g === gatt) handleChanged(g, characteristic.uuid, characteristic.value)
         }
 
         override fun onCharacteristicChanged(
@@ -368,10 +441,14 @@ class BleClient(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            handleChanged(characteristic.uuid, value)
+            if (wantRunning && g === gatt) handleChanged(g, characteristic.uuid, value)
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (!wantRunning || g !== gatt) return
+            if (status == BluetoothGatt.GATT_SUCCESS && descriptor.characteristic.uuid == AUDIO_DATA_UUID) {
+                audioReady(g)
+            }
             if (status in AUTH_STATUSES && descriptor.characteristic.uuid == AUDIO_DATA_UUID) {
                 requestBond(g, descriptor.characteristic)
                 return  // очередь продолжит requestBond, когда сопряжение закончится
@@ -442,11 +519,24 @@ class BleClient(
         }
     }
 
-    private fun handleChanged(uuid: UUID, value: ByteArray?) {
+    // Некоторые стеки доставляют звук раньше подтверждения записи дескриптора.
+    private fun audioReady(g: BluetoothGatt) {
+        if (g !== pendingAudio) return
+        handler.post {
+            if (wantRunning && g === gatt && g === pendingAudio) {
+                pendingAudio = null
+                handler.removeCallbacks(connectTimeout)
+                discovery.reset()
+            }
+        }
+    }
+
+    private fun handleChanged(g: BluetoothGatt, uuid: UUID, value: ByteArray?) {
         if (value == null) return
         when (uuid) {
             AUDIO_DATA_UUID -> {
                 val packet: OmiPacket = parsePacket(value) ?: return
+                if (pendingAudio === g) audioReady(g)
                 val lostNow = tracker.observe(packet)
                 if (lostNow > 0) listener.onLog("потеряно пакетов: $lostNow")
                 if (packet.payload.isNotEmpty()) listener.onAudioFrame(packet.payload)
