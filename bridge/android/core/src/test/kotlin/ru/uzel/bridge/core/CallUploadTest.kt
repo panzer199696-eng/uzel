@@ -20,7 +20,6 @@ class CallUploadTest {
     private val code = AtomicInteger(202)
     @Volatile private var replyBody = ""
     @Volatile private var path: String? = null
-    @Volatile private var auth: String? = null
     @Volatile private var rawQuery: String? = null
     @Volatile private var body: ByteArray = ByteArray(0)
     @Volatile private var type: String? = null
@@ -31,7 +30,6 @@ class CallUploadTest {
         server.createContext("/") { ex ->
             path = ex.requestURI.path
             rawQuery = ex.requestURI.rawQuery
-            auth = ex.requestHeaders.getFirst("Authorization")
             type = ex.requestHeaders.getFirst("Content-Type")
             body = ex.requestBody.readBytes()
             val c = code.get()
@@ -79,7 +77,6 @@ class CallUploadTest {
         val bytes = ByteArray(70_000) { (it % 251).toByte() }
         assertEquals(CallSendResult.QUEUED, send(bytes, c = client(token = "s3cret")))
         assertEquals("/ingest/call", path)
-        assertEquals("Bearer s3cret", auth)
         assertEquals("application/octet-stream", type)
         assertArrayEquals(bytes, body)
         assertEquals(
@@ -92,6 +89,7 @@ class CallUploadTest {
                 "direction" to "in",
                 "number" to "+79990001122",
                 "name" to "Абонент (Фирма Отдел)",
+                "token" to "s3cret",
             ),
             query(),
         )

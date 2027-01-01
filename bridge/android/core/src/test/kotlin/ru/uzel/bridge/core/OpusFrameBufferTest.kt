@@ -11,20 +11,6 @@ import org.junit.Test
 class OpusFrameBufferTest {
 
     @Test
-    fun drainedBatchKeepsCaptureTimeOverNetworkDelay() {
-        val buffer = OpusFrameBuffer()
-        buffer.add(byteArrayOf(1), 4000L)
-        buffer.add(byteArrayOf(2), 4020L)
-        buffer.add(ByteArray(0), 9020L)
-        val old = buffer.drainBatch()!!
-        buffer.add(byteArrayOf(3), 99_000L)
-        assertEquals(4020L, old.deviceTimeMs)
-        assertEquals(2, unpackFrames(old.payload).size)
-        assertEquals(99_000L, buffer.drainBatch()!!.deviceTimeMs)
-        assertNull(buffer.drainBatch())
-    }
-
-    @Test
     fun drainOfEmptyBufferIsNull() {
         assertNull(OpusFrameBuffer().drain())
     }

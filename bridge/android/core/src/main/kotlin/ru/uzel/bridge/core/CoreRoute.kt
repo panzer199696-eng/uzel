@@ -85,15 +85,13 @@ class CoreRoute(
 /** Быстрая проверка адреса: `GET /health` с коротким таймаутом. */
 fun healthProbe(base: String, timeoutMs: Int = 2_500): Boolean =
     try {
-        val conn = Pairing.open(base.trimEnd('/') + "/health")
-        try {
-            conn.connectTimeout = timeoutMs
-            conn.readTimeout = timeoutMs
-            conn.requestMethod = "GET"
-            conn.responseCode in 200..299
-        } finally {
-            conn.disconnect()
-        }
+        val conn = URL(base.trimEnd('/') + "/health").openConnection() as HttpURLConnection
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
+        conn.requestMethod = "GET"
+        val ok = conn.responseCode in 200..299
+        conn.disconnect()
+        ok
     } catch (e: Exception) {
         false
     }

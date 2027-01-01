@@ -16,23 +16,20 @@ import android.os.Looper
 import android.util.Log
 import ru.uzel.bridge.core.AlertSettings
 import ru.uzel.bridge.core.BridgeSnapshot
-import ru.uzel.bridge.core.SnapshotCache
+import ru.uzel.bridge.core.CoreRoute
 import ru.uzel.bridge.core.CoreClient
 import ru.uzel.bridge.core.DiskSpool
 import ru.uzel.bridge.core.OpusFrameBuffer
 import ru.uzel.bridge.core.PendantAlarm
-import ru.uzel.bridge.core.AudioBatch
+import ru.uzel.bridge.core.SendResult
 import ru.uzel.bridge.core.Uploader
-import ru.uzel.bridge.core.UploadRetry
-import java.util.concurrent.atomic.AtomicBoolean
-import android.os.SystemClock
 import java.io.File
 import java.time.ZoneId
 
 /**
  * Служба переднего плана: держит соединение с кулоном, копит кадры Opus,
  * раз в 5 секунд сливает буфер и досылает спул, раз в 30 секунд
- * рассказывает ядру о состоянии по `/device/status`, раз в 2 секунды на экране и раз в 8 секунд в фоне
+ * рассказывает ядру о состоянии по `/device/status`, раз в 2 секунды
  * пишет снимок состояния для экрана ([BridgeSnapshot]). С 1.3.0 ответ на
  * отчёт приносит настройки тревоги и пульс ПК, а служба по ним сама решает,
  * пора ли сказать «Нет связи с кулоном» ([PendantAlarm]).
@@ -55,9 +52,6 @@ class RecorderService : Service() {
     /** Сетевые операции — на своём потоке, main занят уведомлениями. */
     private lateinit var netThread: HandlerThread
     private lateinit var netHandler: Handler
-    // Этот поток продолжает сохранять фрагменты, даже если сеть зависла.
-    private lateinit var diskThread: HandlerThread
-    private lateinit var diskHandler: Handler
     private lateinit var callsThread: HandlerThread
     private lateinit var callsHandler: Handler
     // Looper.getMainLooper(), а НЕ mainLooper: поле службы вычисляется в
@@ -73,42 +67,29 @@ class RecorderService : Service() {
     @Volatile private var lastSentAt = 0L
     private var startedAt = 0L
 
-    private val retry = UploadRetry()
-    private val sending = AtomicBoolean()
-    private val reporting = AtomicBoolean()
-    private var callsWatcher: CallWatcher? = null
-
-    // Медленная сеть не должна накапливать очередь одинаковых заданий.
-    private fun postOnce(handler: Handler, busy: AtomicBoolean, action: () -> Unit) {
-        if (!busy.compareAndSet(false, true)) return
-        if (!handler.post {
-            try {
-                if (running) action()
-            } catch (e: Exception) {
-                Log.w(TAG, "Фоновый проход пропущен: " + e.javaClass.simpleName)
-            } finally {
-                busy.set(false)
-            }
-        }) busy.set(false)
-    }
-
     private val flushTick = object : Runnable {
         override fun run() {
             if (!running) return
-            scheduleUpload(buffer.drainBatch())
+            netHandler.post { flushOnce() }
             main.postDelayed(this, FLUSH_INTERVAL_MS)
         }
-    }
-
-    private val catchUp = Runnable {
-        if (running) scheduleUpload(null)
     }
 
     private val statusTick = object : Runnable {
         override fun run() {
             if (!running) return
-            postOnce(netHandler, reporting) { reportStatusOnce() }
+            netHandler.post { reportStatusOnce() }
             main.postDelayed(this, STATUS_INTERVAL_MS)
+        }
+    }
+
+    /** Записи звонков → ядро (1.2.0). Выключено в настройках — проход ничего не делает. */
+    private val callsTick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            // Свой поток: запись звонка грузится дольше фрагмента и не должна задерживать слив звука.
+            callsHandler.post { CallsSync.runOnce(this@RecorderService) }
+            main.postDelayed(this, CALLS_INTERVAL_MS)
         }
     }
 
@@ -116,7 +97,7 @@ class RecorderService : Service() {
         override fun run() {
             if (!running) return
             writeSnapshot()
-            main.postDelayed(this, if (screenOpen) 2_000L else SNAPSHOT_INTERVAL_MS)
+            main.postDelayed(this, SNAPSHOT_INTERVAL_MS)
         }
     }
 
@@ -124,23 +105,13 @@ class RecorderService : Service() {
         // Колбэки приходят из BLE-стека; буфер потокобезопасен,
         // остальное — только volatile-флаги.
         override fun onAudioFrame(frame: ByteArray) {
-            if (!running) return
-            val receivedAt = System.currentTimeMillis()
-            buffer.add(frame, receivedAt)
-            lastFrameAt = receivedAt
+            buffer.add(frame)
+            lastFrameAt = System.currentTimeMillis()
         }
 
         override fun onConnectionState(connected: Boolean) {
-            if (!running) return
             this@RecorderService.connected = connected
-            val tail = if (connected) null else buffer.connectionLost(System.currentTimeMillis())
-            if (tail != null) {
-                diskHandler.post {
-                    saveOnDisk(tail)
-                    main.post(catchUp)
-                }
-            }
-            main.post { writeSnapshot() }
+            main.post { updateNotification() }
             // Сразу, а не на ближайшем отчёте: время обрыва — точное, снятие сигнала — без задержки.
             netHandler.post { checkPendant() }
         }
@@ -163,10 +134,11 @@ class RecorderService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
-        client = configuredClient()
-        diskThread = HandlerThread("uzel-recorder-disk").apply { start() }
-        diskHandler = Handler(diskThread.looper)
-        spool = audioQueue(this)
+        client = CoreClient(
+            prefs.coreUrl, prefs.uid, token = prefs.apiToken,
+            route = CoreRoute.shared(prefs.coreUrl, prefs.coreUrlRemote),
+        )
+        spool = DiskSpool(File(filesDir, "spool"))
         uploader = Uploader(client, spool)
         buffer = OpusFrameBuffer()
         snapshotFile = Watchdog.snapshotFile(this)
@@ -177,34 +149,11 @@ class RecorderService : Service() {
         createChannel()
     }
 
-    private fun configuredClient() = prefs.uploadClient()
-
-    private fun reloadClient() {
-        netHandler.post {
-            client = configuredClient()
-            uploader.useClient(client)
-            retry.connected()
-            main.post(catchUp)
-        }
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (prefs.coreUrl.isBlank() || (intent == null && !prefs.autoStart)) {
-            stopSelfResult(startId)
-            return START_NOT_STICKY
-        }
         when (intent?.action) {
             ACTION_STOP -> {
-                stopEverything(startId)
+                stopEverything()
                 return START_NOT_STICKY
-            }
-            ACTION_RELOAD -> {
-                if (running) reloadClient()
-                else if (prefs.autoStart) startRecording()
-                else {
-                    stopSelfResult(startId)
-                    return START_NOT_STICKY
-                }
             }
             else -> startRecording()
         }
@@ -212,24 +161,20 @@ class RecorderService : Service() {
     }
 
     private fun startRecording() {
-        if (running) return
-        buffer = OpusFrameBuffer()
-        lastFrameAt = 0L
-        lastSentAt = 0L
-        batteryPercent = null
-        codecName = null
-        connected = false
+        if (running) {
+            updateNotification()
+            return
+        }
         running = true
         alive = true
         startedAt = System.currentTimeMillis()
         startForegroundCompat(buildNotification())
-        reloadClient()
         alarm = PendantAlarm.onServiceStart(prefs.pendantAlarm, startedAt)
         prefs.pendantAlarm = alarm
         ble = BleClient(this, bleListener).also { it.start() }
         main.postDelayed(flushTick, FLUSH_INTERVAL_MS)
         main.postDelayed(statusTick, STATUS_INTERVAL_MS)
-        callsWatcher = CallWatcher(this, callsHandler).also { it.start() }
+        main.postDelayed(callsTick, CALLS_FIRST_DELAY_MS)
         main.post(snapshotTick)
         Watchdog.schedule(this)
         // Для разбора остановок на ColorOS: чем кончился прошлый процесс — в журнал.
@@ -238,36 +183,16 @@ class RecorderService : Service() {
         }
     }
 
-    private fun saveOnDisk(batch: AudioBatch) {
-        try {
-            uploader.saveOffline(batch.payload, batch.deviceTimeMs)
-        } catch (e: Exception) {
-            Log.e(TAG, "Запись в очередь не удалась: " + e.javaClass.simpleName)
-        }
-    }
-
-    /** При долгом запросе следующий фрагмент уходит на диск, а не теряется в памяти. */
-    private fun scheduleUpload(batch: AudioBatch?) {
-        if (sending.compareAndSet(false, true)) {
-            val posted = netHandler.post {
-                try {
-                    val result = uploader.deliver(batch, retry, SystemClock::elapsedRealtime) { running }
-                    if (result.delivered > 0) lastSentAt = System.currentTimeMillis()
-                    if (result.more && running) {
-                        main.removeCallbacks(catchUp)
-                        main.postDelayed(catchUp, 350L)
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Отправка отложена: " + e.javaClass.simpleName)
-                    retry.failed(SystemClock.elapsedRealtime())
-                } finally {
-                    sending.set(false)
-                }
+    /** Слив буфера и досылка спула — только на сетевом потоке. */
+    private fun flushOnce() {
+        val payload = buffer.drain()
+        if (payload != null) {
+            if (uploader.submit(payload, System.currentTimeMillis()) == SendResult.ACCEPTED) {
+                lastSentAt = System.currentTimeMillis()
             }
-            if (posted) return
-            sending.set(false)
         }
-        if (batch != null) diskHandler.post { saveOnDisk(batch) }
+        if (uploader.flush() > 0) lastSentAt = System.currentTimeMillis()
+        main.post { updateNotification() }
     }
 
     private fun reportStatusOnce() {
@@ -281,9 +206,7 @@ class RecorderService : Service() {
             spooled = spool.count(),
             // Версия применяемых настроек: по ней окно ПК видит, дошли ли они до телефона.
             alertsVersion = prefs.alerts?.version,
-            interruptions = buffer.interruptions,
         )
-        if (retry.report(reply.delivered) && spool.cachedCount > 0) main.post(catchUp)
         if (reply.delivered) {
             prefs.lastReportOkAt = System.currentTimeMillis()
         } else {
@@ -296,7 +219,7 @@ class RecorderService : Service() {
         // Ядро 1.1.0+ отвечает сигналом «есть новое»: карточки звонков и виджет.
         reply.tails?.let {
             try {
-                TailsSync.onSignal(this, it)
+                TailsNotifier.onSignal(this, it)
             } catch (e: Exception) {
                 Log.w(TAG, "хвосты: $e")
             }
@@ -337,7 +260,8 @@ class RecorderService : Service() {
 
     private fun writeSnapshot(isRunning: Boolean = running) {
         val stats = ble?.packetStats()
-        val state = BridgeSnapshot(
+        try {
+            BridgeSnapshot(
                 running = isRunning,
                 connected = connected,
                 batteryPercent = batteryPercent,
@@ -345,64 +269,43 @@ class RecorderService : Service() {
                 packets = stats?.received ?: 0,
                 lost = stats?.lost ?: 0,
                 sent = uploader.sent,
-                spooled = spool.cachedCount,
+                spooled = spool.count(),
                 muted = uploader.muted,
                 lastFrameAt = lastFrameAt,
                 startedAt = startedAt,
                 lastSentAt = lastSentAt,
                 writtenAt = System.currentTimeMillis(),
-                interruptedAt = buffer.interruptedAtMs,
-                interruptions = buffer.interruptions,
-                bluetoothUnavailable = isRunning && ble?.bluetoothUnavailable == true,
-            )
-        if (!snapshots.publish(state, SystemClock.elapsedRealtime())) return
-        diskHandler.post {
-            try {
-                state.copy(spooled = spool.cachedCount).writeTo(snapshotFile)
-            } catch (e: Exception) {
-                Log.w(TAG, "Снимок состояния не записан: " + e.javaClass.simpleName)
-            }
+            ).writeTo(snapshotFile)
+        } catch (e: Exception) {
+            Log.w(TAG, "снимок состояния не записан: $e")
         }
     }
 
-    private fun stopEverything(startId: Int) {
+    private fun stopEverything() {
         running = false
         alive = false
         Watchdog.cancel(this)
         main.removeCallbacks(flushTick)
-        main.removeCallbacks(catchUp)
         main.removeCallbacks(statusTick)
-        callsWatcher?.stop()
-        callsWatcher = null
+        main.removeCallbacks(callsTick)
         main.removeCallbacks(snapshotTick)
         ble?.stop()
         ble = null
         connected = false
         writeSnapshot(isRunning = false)
-        // Хвост берём сейчас. Поздний ответ от ПК не должен захватить новую запись
-        // или остановить службу, если пользователь уже нажал «Включить».
-        val tail = buffer.drainBatch()
-        diskHandler.post {
-            if (tail != null) saveOnDisk(tail)
-            netHandler.post {
-                try {
-                    if (!running) {
-                        alarm = PendantAlarm.State()
-                        prefs.pendantAlarm = alarm
-                        PendantNotifier.clear(this)
-                        val result = uploader.deliver(null, retry, SystemClock::elapsedRealtime) { !running }
-                        if (result.delivered > 0) lastSentAt = System.currentTimeMillis()
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Финальная досылка отложена: " + e.javaClass.simpleName)
-                } finally {
-                    main.post {
-                        if (!running && stopSelfResult(startId)) {
-                            writeSnapshot(isRunning = false)
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                        }
-                    }
-                }
+        // Мост выключили кнопкой — обрыва нет, сигнал о кулоне неуместен.
+        netHandler.post {
+            alarm = PendantAlarm.State()
+            prefs.pendantAlarm = alarm
+            PendantNotifier.clear(this)
+        }
+        // Финальный слив — после него можно умирать.
+        netHandler.post {
+            buffer.drain()?.let { uploader.submit(it, System.currentTimeMillis()) }
+            uploader.flush()
+            main.post {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }
     }
@@ -418,20 +321,12 @@ class RecorderService : Service() {
     }
 
     override fun onDestroy() {
-        val interrupted = running
+        if (running) writeSnapshot(isRunning = false)
         running = false
-        if (interrupted) {
-            val tail = buffer.drainBatch()
-            if (tail != null) diskHandler.post { saveOnDisk(tail) }
-            writeSnapshot(isRunning = false)
-        }
         alive = false
         main.removeCallbacksAndMessages(null)
         ble?.stop()
-        diskThread.quitSafely()
         netThread.quitSafely()
-        callsWatcher?.stop()
-        callsWatcher = null
         callsThread.quitSafely()
         super.onDestroy()
     }
@@ -442,8 +337,6 @@ class RecorderService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         // Канал 0.1.0 был обычной важности — убираем, чтобы не висел в шторке.
         nm.deleteNotificationChannel(OLD_CHANNEL_ID)
-        // Сведения о разборе звонков остались в приложении.
-        nm.deleteNotificationChannel("uzel_cards")
         nm.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID,
@@ -473,10 +366,15 @@ class RecorderService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE,
         )
+        val state = if (connected) {
+            getString(R.string.state_connected)
+        } else {
+            getString(R.string.state_disconnected)
+        }
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_uzel)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.quiet_service_note))
+            .setContentText(state)
             .setContentIntent(intent)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -485,32 +383,37 @@ class RecorderService : Service() {
             .build()
     }
 
-    companion object {
-        private val snapshots = SnapshotCache()
-        val currentSnapshot: BridgeSnapshot? get() = snapshots.latest
+    private var lastNotifiedConnected: Boolean? = null
 
-        @Volatile private var sharedQueue: DiskSpool? = null
-
-        fun audioQueue(context: Context): DiskSpool = sharedQueue ?: synchronized(this) {
-            sharedQueue ?: DiskSpool(File(context.applicationContext.filesDir, "spool")).also { sharedQueue = it }
+    /** Текст уведомления меняется только при смене связи — без дёрганья раз в 5 с. */
+    private fun updateNotification() {
+        if (lastNotifiedConnected == connected) return
+        lastNotifiedConnected = connected
+        val nm = getSystemService(NotificationManager::class.java)
+        try {
+            nm.notify(NOTE_ID, buildNotification())
+        } catch (e: SecurityException) {
+            // Уведомления запрещены — служба работает и без них.
         }
+    }
 
+    companion object {
         const val ACTION_START = "ru.uzel.bridge.action.START"
         const val ACTION_STOP = "ru.uzel.bridge.action.STOP"
-        private const val ACTION_RELOAD = "ru.uzel.bridge.action.RELOAD"
         private const val TAG = "RecorderService"
         private const val OLD_CHANNEL_ID = "uzel_recorder"
         private const val CHANNEL_ID = "uzel_quiet"
         private const val NOTE_ID = 42
         private const val FLUSH_INTERVAL_MS = 5_000L
         private const val STATUS_INTERVAL_MS = 30_000L
-        @Volatile var screenOpen = false
-        private const val SNAPSHOT_INTERVAL_MS = 8_000L
+        private const val SNAPSHOT_INTERVAL_MS = 2_000L
+        private const val CALLS_INTERVAL_MS = 60_000L
+        private const val CALLS_FIRST_DELAY_MS = 15_000L
 
         /**
          * Служба работает прямо сейчас, в этом процессе. Флаг в памяти, а не файл:
          * процесс убили (обновление приложения, ColorOS) — флаг сбрасывается сам,
-         * а снимок на диске ещё может выглядеть свежим (поймано 10.11.2026).
+         * а снимок на диске ещё 15 секунд выглядит свежим и врёт (поймано 10.11.2026).
          */
         @Volatile
         var alive = false
@@ -519,10 +422,6 @@ class RecorderService : Service() {
         fun start(context: Context) {
             val intent = Intent(context, RecorderService::class.java).setAction(ACTION_START)
             context.startForegroundService(intent)
-        }
-
-        fun reload(context: Context) {
-            context.startForegroundService(Intent(context, RecorderService::class.java).setAction(ACTION_RELOAD))
         }
 
         fun stop(context: Context) {

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="widget_bg">#FF121716</color>
-    <color name="widget_text">#FFE7EFEC</color>
-    <color name="widget_text_dim">#FFA1B3AC</color>
-    <color name="widget_accent">#FF2DD4A8</color>
-    <color name="widget_on_accent">#FF05221A</color>
+    <color name="widget_bg">@android:color/system_neutral1_900</color>
+    <color name="widget_text">@android:color/system_neutral1_50</color>
+    <color name="widget_text_dim">@android:color/system_neutral2_200</color>
+    <color name="widget_accent">@android:color/system_accent1_200</color>
+    <color name="widget_on_accent">@android:color/system_accent1_800</color>
 </resources>

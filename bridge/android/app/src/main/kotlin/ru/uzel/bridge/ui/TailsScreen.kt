@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -27,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,13 +60,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -87,18 +85,11 @@ import java.time.ZoneId
 private class TailsModel(items: List<Tail>, val callbacks: List<Callback>) {
     val fresh: List<TailGroup> = groupByCall(TailView.fresh(items))
     val freshCount = fresh.sumOf { it.items.size }
-    val groups = mapOf(
-        TailSection.NEW to fresh,
-        TailSection.PERSONAL to groupByCall(items.filter { it.status == "personal" }),
-        TailSection.REVIEW to groupByCall(items.filter { it.status == "review" }),
-        TailSection.FILTERED to groupByCall(items.filter { it.status == "filtered" }),
-    )
     val mine = TailView.mine(items)
     val theirs = TailView.theirs(items)
 
     fun count(s: TailSection) = when (s) {
         TailSection.NEW -> freshCount
-        TailSection.PERSONAL, TailSection.REVIEW, TailSection.FILTERED -> groups.getValue(s).sumOf { it.items.size }
         TailSection.MINE -> mine.size
         TailSection.THEIRS -> theirs.size
         TailSection.CALLBACKS -> callbacks.size
@@ -114,7 +105,7 @@ fun TailsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit) {
     }
     val state = vm.tails
     val model = remember(state.value, vm.callbackList) { TailsModel(state.value?.items.orEmpty(), vm.callbackList) }
-    val wide = twoPanels()
+    val wide = isWide()
     val freshList = rememberLazyListState()
     val lead = 1 + (if (state.error != null) 1 else 0)
 
@@ -155,7 +146,7 @@ fun TailsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit) {
                 }
                 val right = if (vm.tailSection == TailSection.NEW) TailSection.MINE else vm.tailSection
                 LazyColumn(Modifier.weight(1f).fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
-                    item { Chips(vm, TailSection.entries.filter { it != TailSection.NEW }, right, model) }
+                    item { Chips(vm, listOf(TailSection.MINE, TailSection.THEIRS, TailSection.CALLBACKS), right, model) }
                     sectionBody(vm, right, model, openIntent)
                 }
             }
@@ -173,19 +164,13 @@ fun TailsScreen(vm: AppViewModel, openIntent: (Intent) -> Unit) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Chips(vm: AppViewModel, sections: List<TailSection>, selected: TailSection, model: TailsModel) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val main = listOf(TailSection.MINE, TailSection.THEIRS, TailSection.REVIEW)
-    val choices = (main + sections).distinct().filter {
-        it in sections && (expanded || it in main || it == selected || (it == TailSection.NEW && model.freshCount > 0))
-    }
-    FlowRow(
-        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        choices.forEach { s ->
+        sections.forEach { s ->
             val n = model.count(s)
             FilterChip(
                 selected = s == selected,
@@ -199,14 +184,6 @@ private fun Chips(vm: AppViewModel, sections: List<TailSection>, selected: TailS
                 },
             )
         }
-        if (expanded || choices.size < sections.size) {
-            FilterChip(
-                selected = false,
-                onClick = { expanded = !expanded },
-                shape = CircleShape,
-                label = { Text(stringResource(if (expanded) R.string.hide_options else R.string.more)) },
-            )
-        }
     }
 }
 
@@ -215,9 +192,6 @@ private fun sectionTitle(s: TailSection) = when (s) {
     TailSection.MINE -> R.string.tails_mine
     TailSection.THEIRS -> R.string.tails_theirs
     TailSection.CALLBACKS -> R.string.tails_callbacks
-    TailSection.PERSONAL -> R.string.tails_personal
-    TailSection.REVIEW -> R.string.tails_review
-    TailSection.FILTERED -> R.string.tails_filtered
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -236,15 +210,11 @@ private fun LazyListScope.statusItems(vm: AppViewModel) {
 private fun LazyListScope.sectionBody(vm: AppViewModel, section: TailSection, model: TailsModel, openIntent: (Intent) -> Unit) {
     val loaded = vm.tails.value != null
     when (section) {
-        TailSection.NEW, TailSection.PERSONAL, TailSection.REVIEW, TailSection.FILTERED -> {
-            val grouped = model.groups.getValue(section)
-            if (loaded && grouped.isEmpty() && section != TailSection.NEW) {
-                item { EmptyState(Icons.Rounded.TaskAlt, stringResource(R.string.tails_separate_empty), stringResource(R.string.tails_separate_note)) }
-            }
-            if (loaded && grouped.isEmpty() && section == TailSection.NEW) {
+        TailSection.NEW -> {
+            if (loaded && model.fresh.isEmpty()) {
                 item { EmptyState(Icons.Rounded.TaskAlt, stringResource(R.string.tails_new_empty), stringResource(R.string.tails_new_empty_text)) }
             }
-            items(grouped, key = { "g" + (it.callId ?: it.items.first().id) }) { g ->
+            items(model.fresh, key = { "g" + (it.callId ?: it.items.first().id) }) { g ->
                 NewGroup(vm, g, focused = g.callId != null && g.callId == vm.focusCallId)
             }
         }
@@ -269,13 +239,12 @@ private fun LazyListScope.sectionBody(vm: AppViewModel, section: TailSection, mo
 @Composable
 private fun NewGroup(vm: AppViewModel, g: TailGroup, focused: Boolean) {
     val scheme = MaterialTheme.colorScheme
-    val res = LocalResources.current
+    val res = LocalContext.current.resources
     val borderColor by animateColorAsState(
         if (focused) scheme.primary else scheme.outlineVariant,
         label = "focusBorder",
     )
     val conversation = g.items.firstNotNullOfOrNull { it.conversationId }
-    val pendant = g.items.first().source == "pendant"
     Surface(
         shape = InstrumentLargeRadius,
         color = scheme.surfaceContainer,
@@ -285,11 +254,11 @@ private fun NewGroup(vm: AppViewModel, g: TailGroup, focused: Boolean) {
         Column(Modifier.padding(15.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Surface(shape = RoundedCornerShape(10.dp), color = scheme.primary.copy(alpha = 0.14f)) {
-                    Icon(if (pendant) Icons.Rounded.Forum else Icons.Rounded.Call, null, tint = scheme.primary, modifier = Modifier.padding(8.dp).size(17.dp))
+                    Icon(Icons.Rounded.Call, null, tint = scheme.primary, modifier = Modifier.padding(8.dp).size(17.dp))
                 }
                 Spacer(Modifier.size(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(g.person ?: stringResource(if (pendant) R.string.tails_from_pendant else R.string.tails_unknown_person), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(g.person ?: stringResource(R.string.tails_unknown_person), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     g.saidAt?.let {
                         Text(
                             whenText(res, (it * 1000).toLong()),
@@ -320,7 +289,7 @@ private fun NewGroup(vm: AppViewModel, g: TailGroup, focused: Boolean) {
 @Composable
 private fun NewTail(vm: AppViewModel, t: Tail) {
     val scheme = MaterialTheme.colorScheme
-    val res = LocalResources.current
+    val res = LocalContext.current.resources
     val busy = vm.tailBusy[t.id] == true
     val who = t.person ?: stringResource(R.string.tails_unknown_person)
     val sideLabel = stringResource(if (t.mine) R.string.tail_side_me else R.string.tail_side_them, who)
@@ -364,7 +333,7 @@ private fun NewTail(vm: AppViewModel, t: Tail) {
 @Composable
 private fun OpenTailRow(vm: AppViewModel, t: Tail) {
     val scheme = MaterialTheme.colorScheme
-    val res = LocalResources.current
+    val res = LocalContext.current.resources
     val busy = vm.tailBusy[t.id] == true
     val who = t.person ?: stringResource(R.string.tails_unknown_person)
     val sideLabel = stringResource(if (t.mine) R.string.tail_side_me else R.string.tail_side_them, who)
@@ -474,7 +443,7 @@ private fun LazyListScope.callbackItems(vm: AppViewModel, list: List<Callback>, 
 @Composable
 private fun CallbackRow(vm: AppViewModel, cb: Callback, openIntent: (Intent) -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val res = LocalResources.current
+    val res = LocalContext.current.resources
     Surface(
         shape = InstrumentRadius,
         color = scheme.surfaceContainer,

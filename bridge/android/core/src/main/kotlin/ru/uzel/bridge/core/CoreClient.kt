@@ -15,10 +15,10 @@ enum class SendResult {
     /** 204 — запись заглушена приватностью: фрагмент не нужен, выбросить. */
     MUTED,
 
-    /** Непригодный формат или превышение лимита размера тела. */
+    /** Прочие 4xx — формат отвергнут, повтор не поможет, выбросить. */
     REJECTED,
 
-    /** Временная ошибка, включая ошибки привязки и перегрузку ПК. */
+    /** 5xx или сеть недоступна — стоит повторить позже (через спул). */
     FAILED,
 }
 
@@ -27,7 +27,7 @@ enum class SendResult {
  * зависимостей (как у MCP-сервера в P6: меньше того, что сломается).
  *
  * Контракт — `core/uzel/app.py`:
- * - `POST /ingest/opus?uid=…&source=android&device_time_ms=…&spooled=true`,
+ * - `POST /ingest/opus?uid=…&source=android&device_time_ms=…&token=…`,
  *   тело — кадры Opus с префиксом длины (`opus-frames/1`);
  * - `POST /device/status` — JSON о кулоне и канале;
  * - `GET /health` — проверка доступности.
@@ -47,25 +47,20 @@ class CoreClient(
 ) {
     private val route: CoreRoute = route ?: CoreRoute(baseUrl)
 
-    // Авторизация по заголовку. Старые токены с кириллицей требуют кодирования в URL.
-    private val bearer = token?.takeIf { it.isNotBlank() && it.all { c -> c.code in 33..126 } }
-    private val legacy = token?.takeIf { it.isNotBlank() && bearer == null }
-
     /** Отправляет фрагмент (тело `opus-frames/1`). Исключений наружу не даёт. */
-    fun sendAudio(payload: ByteArray, deviceTimeMs: Long? = null, spooled: Boolean = false): SendResult {
+    fun sendAudio(payload: ByteArray, deviceTimeMs: Long? = null): SendResult {
         val url = buildString {
             append("/ingest/opus?uid=").append(urlEnc(uid))
             append("&source=").append(urlEnc(source))
             if (deviceTimeMs != null) append("&device_time_ms=").append(deviceTimeMs)
-            if (spooled) append("&spooled=true")
-            legacy?.let { append("&token=").append(urlEnc(it)) }
+            if (!token.isNullOrBlank()) append("&token=").append(urlEnc(token))
         }
         val code = post(url, payload, "application/octet-stream")
         return when {
             code == null -> SendResult.FAILED
             code == 202 -> SendResult.ACCEPTED
             code == 204 -> SendResult.MUTED
-            code == 400 || code == 413 -> SendResult.REJECTED
+            code in 400..499 -> SendResult.REJECTED
             else -> SendResult.FAILED
         }
     }
@@ -84,7 +79,7 @@ class CoreClient(
             append("&direction=").append(urlEnc(meta.direction))
             meta.number?.let { append("&number=").append(urlEnc(it)) }
             meta.name?.let { append("&name=").append(urlEnc(it)) }
-            legacy?.let { append("&token=").append(urlEnc(it)) }
+            if (!token.isNullOrBlank()) append("&token=").append(urlEnc(token))
         }
         val code = route.attempt { base ->
             exchange(base + url, "application/octet-stream", length) { out -> open().use { it.copyTo(out) } }?.code
@@ -123,7 +118,6 @@ class CoreClient(
         lost: Long,
         spooled: Int,
         alertsVersion: Int? = null,
-        interruptions: Int = 0,
     ): StatusReply {
         // JSON собирается строкой: значений с кириллицей нет, но экранирование честное.
         val json = buildString {
@@ -134,13 +128,12 @@ class CoreClient(
             append(",\"packets\":").append(packets)
             append(",\"lost\":").append(lost)
             append(",\"spooled\":").append(spooled)
-            if (interruptions > 0) append(",\"interruptions\":").append(interruptions)
             if (alertsVersion != null) append(",\"alerts_version\":").append(alertsVersion)
             append("}")
         }
         val url = buildString {
             append("/device/status")
-            legacy?.let { append("?token=").append(urlEnc(it)) }
+            if (!token.isNullOrBlank()) append("?token=").append(urlEnc(token))
         }
         val reply = postForReply(url, json.toByteArray(Charsets.UTF_8), "application/json; charset=utf-8")
         if (reply == null || reply.code !in 200..299) return StatusReply(delivered = false, tails = null)
@@ -182,28 +175,23 @@ class CoreClient(
     /** Один POST; `null` — сеть недоступна, файл не открылся или другой сбой транспорта. */
     private fun exchange(url: String, contentType: String, length: Long, write: (OutputStream) -> Unit): Reply? {
         return try {
-            val conn = Pairing.open(url)
-            try {
-                conn.instanceFollowRedirects = false
-                bearer?.let { conn.setRequestProperty("Authorization", "Bearer $it") }
-                conn.connectTimeout = connectTimeoutMs
-                conn.readTimeout = readTimeoutMs
-                conn.doOutput = true
-                conn.requestMethod = "POST"
-                conn.setRequestProperty("Content-Type", contentType)
-                conn.setFixedLengthStreamingMode(length)
-                conn.outputStream.use(write)
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val text = try {
-                    stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
-                } catch (e: Exception) {
-                    ""
-                }
-                Reply(code, text)
-            } finally {
-                conn.disconnect()
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.doOutput = true
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", contentType)
+            conn.setFixedLengthStreamingMode(length)
+            conn.outputStream.use(write)
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = try {
+                stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+            } catch (e: Exception) {
+                ""
             }
+            conn.disconnect()
+            Reply(code, text)
         } catch (e: Exception) {
             null
         }

@@ -1,6 +1,9 @@
 package ru.uzel.bridge
 
 import android.app.ActivityManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -8,34 +11,120 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONArray
 import org.json.JSONObject
 import ru.uzel.bridge.core.ApiResult
+import ru.uzel.bridge.core.CallCardItem
+import ru.uzel.bridge.core.CardWatch
+import ru.uzel.bridge.core.CoreApi
+import ru.uzel.bridge.core.CoreRoute
 import ru.uzel.bridge.core.ExitDiagnosis
 import ru.uzel.bridge.core.ExitKind
 import ru.uzel.bridge.core.TailsList
 import ru.uzel.bridge.core.TailsSignal
 import java.io.File
 
-/** Счётчики обновляются в приложении. За текстом идём только для видимого виджета. */
-object TailsSync {
+/**
+ * Сигнал «есть новое» из ответа `/device/status` (раз в 30 с, отдельного
+ * опроса нет): карточки-уведомления о разобранных звонках и данные виджета.
+ * Вызывается со служебного сетевого потока.
+ */
+object TailsNotifier {
+
+    private const val TAG = "UzelTails"
+    const val CHANNEL_ID = "uzel_cards"
+    private const val NOTE_BASE = 10_000
+
     fun onSignal(context: Context, signal: TailsSignal) {
         val prefs = Prefs(context)
-        val previous = TailsSignal(prefs.tailsNew, prefs.tailsOpen, prefs.cardsSeenAt)
-        if (previous == signal) return
-        val ids = AppWidgetManager.getInstance(context)?.getAppWidgetIds(
-            ComponentName(context, TailsWidget::class.java),
-        )
-        if (signal.refreshWidget(previous, ids != null && ids.isNotEmpty())) {
-            val result = prefs.api().tails(source = "all")
-            if (result !is ApiResult.Ok) return // повторим при следующем отчёте
-            TailsWidget.save(context, result.value)
+        val countsChanged = prefs.tailsNew != signal.new || prefs.tailsOpen != signal.open
+        prefs.tailsNew = signal.new
+        prefs.tailsOpen = signal.open
+        val api = CoreApi(prefs.coreUrl, prefs.apiToken, route = CoreRoute.shared(prefs.coreUrl, prefs.coreUrlRemote))
+        var fetched = false
+        when (val step = CardWatch.step(prefs.cardsSeenAt, signal.cardsAt)) {
+            is CardWatch.Step.Baseline -> prefs.cardsSeenAt = step.at
+            is CardWatch.Step.Fetch -> when (val r = api.cards(step.since)) {
+                is ApiResult.Ok -> {
+                    CardWatch.notifiable(r.value.cards).forEach { notifyCard(context, it) }
+                    // Ядро отдаёт не больше limit карточек: следующий сигнал доберёт остальные.
+                    prefs.cardsSeenAt = r.value.cards.mapNotNull { it.analysedAt }.maxOrNull()
+                        ?: r.value.latest ?: signal.cardsAt
+                    fetched = true
+                }
+                // Не достучались — попробуем на следующем отчёте, точка отсчёта прежняя.
+                is ApiResult.Fail -> Log.d(TAG, "карточки не получены: ${r.message}")
+            }
+            CardWatch.Step.Nothing -> Unit
         }
-        if (previous.new != signal.new) prefs.tailsNew = signal.new
-        if (previous.open != signal.open) prefs.tailsOpen = signal.open
-        if (previous.cardsAt != signal.cardsAt) prefs.cardsSeenAt = signal.cardsAt
+        if (countsChanged || fetched) {
+            (api.tails() as? ApiResult.Ok)?.let { TailsWidget.save(context, it.value) }
+        }
+    }
+
+    fun createChannel(context: Context) {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID,
+                context.getString(R.string.cards_channel),
+                // LOW: в шторке и в строке состояния, но без звука и всплывания.
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = context.getString(R.string.cards_channel_text)
+                setSound(null, null)
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            },
+        )
+    }
+
+    private fun notifyCard(context: Context, card: CallCardItem) {
+        createChannel(context)
+        val res = context.resources
+        val person = card.person ?: res.getString(R.string.card_unknown_person)
+        val n = card.tails.size
+        val count = res.getQuantityString(R.plurals.card_tails, n, n)
+        val id = NOTE_BASE + ((card.callId ?: card.conversationId?.toString() ?: "").hashCode() and 0xFFFF)
+        val open = PendingIntent.getActivity(
+            context,
+            id,
+            Intent(context, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_OPEN_TAILS)
+                .putExtra(MainActivity.EXTRA_CALL_ID, card.callId),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val body = buildString {
+            card.summary?.let { append(it) }
+            card.tails.take(5).forEach { append(if (isEmpty()) "" else "\n").append("· ").append(it.text) }
+        }
+        // На экране блокировки — без имени и сути разговора.
+        val public = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_uzel)
+            .setContentTitle(res.getString(R.string.card_public))
+            .setContentText(count)
+            .build()
+        val note = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_uzel)
+            .setContentTitle(res.getString(R.string.card_title, person))
+            .setContentText(card.summary ?: card.tails.first().text)
+            .setSubText(count)
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(public)
+            .apply { card.analysedAt?.let { setWhen((it * 1000).toLong()).setShowWhen(true) } }
+            .build()
+        try {
+            context.getSystemService(NotificationManager::class.java)?.notify(id, note)
+        } catch (e: SecurityException) {
+            // Уведомления запрещены — карточка видна во вкладке «Хвосты».
+        }
     }
 }
 
@@ -45,11 +134,6 @@ object TailsSync {
  * когда получают список от ядра. Сам виджет в сеть не ходит.
  */
 class TailsWidget : AppWidgetProvider() {
-
-    override fun onEnabled(context: Context) {
-        // При первом размещении обновим виджет на следующем сигнале.
-        Prefs(context).tailsOpen = -1
-    }
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         ids.forEach { manager.updateAppWidget(it, render(context)) }
@@ -61,7 +145,7 @@ class TailsWidget : AppWidgetProvider() {
         /** Запомнить список для виджета и перерисовать его. */
         fun save(context: Context, list: TailsList) {
             val top = JSONArray()
-            ru.uzel.bridge.core.TailView.active(list.items).take(3).forEach {
+            list.items.take(3).forEach {
                 top.put(JSONObject().put("text", it.text).put("person", it.person ?: JSONObject.NULL).put("new", it.status == "new"))
             }
             try {

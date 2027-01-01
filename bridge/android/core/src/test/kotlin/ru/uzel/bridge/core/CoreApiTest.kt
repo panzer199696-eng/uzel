@@ -217,8 +217,6 @@ class CoreApiTest {
             val (code, body) = when {
                 lastAuth != "Bearer s3cret" -> 401 to """{"detail":"нет"}"""
                 path == "/ui/api/day" -> 200 to dayJson
-                path == "/ui/api/live" && ex.requestURI.rawQuery == "with_utterances=true" ->
-                    200 to """{"minutes":30,"pending":1,"truncated":false,"transcript":[{"id":7,"text":"Смета готова","started":"11:35:12","source":"call"},{"id":8,"text":"Скрыто","is_private":true}]}"""
                 path == "/privacy/mute" -> 200 to """{"запись":"выключена","причина":"x","код":"muted","до":"2026-10-23T18:00:00"}"""
                 path == "/ui/api/batch/start" && lastMethod == "POST" ->
                     200 to """{"started":false,"reason":"stop_file","batch":{"running":false,"can_start":false,"blocked":"stop_file"}}"""
@@ -237,27 +235,6 @@ class CoreApiTest {
     fun down() = server.stop(0)
 
     private fun url() = "http://127.0.0.1:${server.address.port}/"
-
-    @Test
-    fun `новое ядро явно разрешает открыть свежую речь`() {
-        assertFalse(parseDay(dayJson).freshText)
-        assertTrue(parseDay("""{"fresh_text":true}""").freshText)
-        val r = CoreApi(url(), "s3cret").recentSpeech()
-        assertTrue(r is ApiResult.Ok)
-        val data = (r as ApiResult.Ok).value
-        assertEquals(1, data.pending)
-        assertEquals("Смета готова", data.lines.single().text)
-        assertEquals("11:35:12", data.lines.single().started)
-        assertTrue(data.lines.single().call)
-        assertFalse(data.truncated)
-        assertEquals("Bearer s3cret", lastAuth)
-    }
-
-    @Test
-    fun `при отказе сервера текст недоступен`() {
-        val response = CoreApi(url(), "").recentSpeech()
-        assertEquals(FailReason.UNAUTHORIZED, (response as ApiResult.Fail).reason)
-    }
 
     @Test
     fun `токен уходит заголовком, ответ разбирается`() {

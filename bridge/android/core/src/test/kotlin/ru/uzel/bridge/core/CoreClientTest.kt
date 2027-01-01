@@ -12,7 +12,7 @@ import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Один записанный запрос: путь, query и тело целиком. */
-private class Recorded(path: String, query: String?, body: ByteArray, contentType: String?, val auth: String?) {
+private class Recorded(path: String, query: String?, body: ByteArray, contentType: String?) {
     val path = path
     val query = query ?: ""
     val body = body
@@ -38,7 +38,6 @@ class CoreClientTest {
                     query = exchange.requestURI.rawQuery,
                     body = body,
                     contentType = exchange.requestHeaders.getFirst("Content-Type"),
-                    auth = exchange.requestHeaders.getFirst("Authorization"),
                 )
             )
             exchange.sendResponseHeaders(status.get(), -1)
@@ -81,20 +80,7 @@ class CoreClientTest {
     }
 
     @Test
-    fun asciiTokenInHeaderAcrossRequests() {
-        status.set(202)
-        val secured = CoreClient("http://127.0.0.1:${server.address.port}", "phone-1", token = "unit-test")
-        secured.sendAudio(byteArrayOf(1))
-        secured.reportStatus(null, null, false, 0, 0, 1)
-        assertEquals(2, recorded.size)
-        recorded.forEach {
-            assertFalse(it.query.contains("token="))
-            assertEquals("Bearer unit-test", it.auth)
-        }
-    }
-
-    @Test
-    fun unicodeTokenLegacyCompatibility() {
+    fun tokenSentAsQueryParameterWhenSet() {
         status.set(202)
         val secured = CoreClient(
             baseUrl = "http://127.0.0.1:${server.address.port}",
@@ -167,16 +153,6 @@ class CoreClientTest {
         assertTrue(json.contains("\"packets\":10"))
         assertTrue(json.contains("\"lost\":2"))
         assertTrue(json.contains("\"spooled\":3"))
-    }
-
-    @Test
-    fun передаёмОбрывыОтдельноБезПовторногоЗапроса() {
-        status.set(200)
-        val reply = client.reportStatusReply(70, "opus", true, 123, 0, 0, interruptions = 2)
-        assertTrue(reply.delivered)
-        val body = String(recorded.single().body, Charsets.UTF_8)
-        assertTrue(body.contains("\"lost\":0"))
-        assertTrue(body.contains("\"interruptions\":2"))
     }
 
     @Test

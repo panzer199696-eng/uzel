@@ -21,7 +21,7 @@ import ru.uzel.bridge.core.Reminders
  */
 object PendantNotifier {
 
-    private const val CHANNEL_ID = "uzel_pendant_quiet"
+    private const val CHANNEL_ID = "uzel_pendant"
     private const val NOTE_ID = 43
 
     fun show(context: Context) {
@@ -30,13 +30,9 @@ object PendantNotifier {
             NotificationChannel(
                 CHANNEL_ID,
                 context.getString(R.string.pendant_alert_channel),
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = context.getString(R.string.pendant_alert_channel_text)
-                setSound(null, null)
-                enableVibration(false)
-                setShowBadge(false)
-            },
+                // DEFAULT: со звуком, но без всплывания — сигнал, а не тревога на весь экран.
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply { description = context.getString(R.string.pendant_alert_channel_text) },
         )
         val open = PendingIntent.getActivity(
             context,

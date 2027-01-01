@@ -29,13 +29,13 @@ android {
         applicationId = "ru.uzel.bridge"
         minSdk = 26
         targetSdk = 37
-        versionCode = 20
-        versionName = "1.6.3"
+        versionCode = 11
+        versionName = "1.4.0"
     }
 
     buildTypes {
-        // Для внутреннего пилота подписываем готовый release тем же сертификатом,
-        // что и установленный клиент. Сборка не включает режим отладки.
+        // Ставится debug-сборка: она подписана тем же ключом, что и 0.1.0 на
+        // телефоне, — обновление поверх сохраняет адрес, токен и спул.
         release {
             isMinifyEnabled = false
         }
@@ -54,13 +54,6 @@ android {
 
 dependencies {
     implementation(project(":core"))
-    val localQr = System.getenv("UZEL_QR_LIBS")
-    if (localQr != null) {
-        implementation(files(File(localQr,"core-3.5.3.jar"), File(localQr,"zxing-android-embedded-4.3.0.aar")))
-    } else {
-        implementation("com.journeyapps:zxing-android-embedded:4.3.0")
-        implementation("com.google.zxing:core:3.5.3")
-    }
 
     val bom = platform("androidx.compose:compose-bom:2026.09.00")
     implementation(bom)

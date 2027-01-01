@@ -50,11 +50,7 @@ data class CallCardItem(
 data class CardsPage(val cards: List<CallCardItem>, val latest: Double?)
 
 /** Дешёвый сигнал «есть новое» в ответе `/device/status` и `/ui/api/status`. */
-data class TailsSignal(val new: Int, val open: Int, val cardsAt: Double?) {
-    /** Синхронизация без звуков и системных уведомлений. */
-    fun refreshWidget(previous: TailsSignal, installed: Boolean): Boolean =
-        installed && this != previous
-}
+data class TailsSignal(val new: Int, val open: Int, val cardsAt: Double?)
 
 /** Действие над хвостом: `POST /ui/api/tails/{id}/action`. */
 enum class TailAction(val wire: String) {
@@ -139,7 +135,6 @@ data class TailGroup(
 
 /** Разделы экрана «Хвосты»; порядок внутри — как прислало ядро. */
 object TailView {
-    fun active(items: List<Tail>): List<Tail> = items.filter { it.status == "new" || it.status == "open" || it.status == "delegated" }
     /** Ждут разбора человеком. */
     fun fresh(items: List<Tail>): List<Tail> = items.filter { it.status == "new" }
 
@@ -193,9 +188,5 @@ object CardWatch {
     }
 
     /** Уведомлять только о звонках, из которых вышел хотя бы один хвост. */
-    fun notifiable(cards: List<CallCardItem>): List<CallCardItem> = cards.mapNotNull { card ->
-        // Старое ядро может возвращать вместе активные и отложенные дела.
-        val active = TailView.active(card.tails)
-        if (active.isEmpty()) null else card.copy(tails = active)
-    }
+    fun notifiable(cards: List<CallCardItem>): List<CallCardItem> = cards.filter { it.tails.isNotEmpty() }
 }

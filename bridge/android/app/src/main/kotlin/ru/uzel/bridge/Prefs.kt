@@ -1,11 +1,7 @@
 package ru.uzel.bridge
 
 import android.content.Context
-import android.content.SharedPreferences
 import ru.uzel.bridge.core.AlertSettings
-import ru.uzel.bridge.core.CoreApi
-import ru.uzel.bridge.core.CoreClient
-import ru.uzel.bridge.core.CoreRoute
 import ru.uzel.bridge.core.PendantAlarm
 import ru.uzel.bridge.core.PulseInfo
 import ru.uzel.bridge.core.Reminders
@@ -15,27 +11,7 @@ class Prefs(context: Context) {
 
     private val sp = context.getSharedPreferences("uzel_bridge", Context.MODE_PRIVATE)
 
-    /** Адрес и ключ меняются вместе, чтобы служба не отправила старый ключ на новый ПК. */
-    fun saveConnection(url: String, remoteUrl: String, uid: String, token: String) = synchronized(sp) {
-        sp.edit()
-            .putString(KEY_URL, url)
-            .putString(KEY_URL_REMOTE, remoteUrl)
-            .putString(KEY_UID, uid)
-            .putString(KEY_TOKEN, token)
-            .apply()
-    }
-
-    // Под блокировкой только чтение единого набора настроек, никаких сетевых запросов.
-    fun api() = synchronized(sp) {
-        CoreApi(coreUrl, apiToken, route = CoreRoute.shared(coreUrl, coreUrlRemote))
-    }
-
-    fun uploadClient(readTimeoutMs: Int = 10_000) = synchronized(sp) {
-        CoreClient(coreUrl, uid, token = apiToken, readTimeoutMs = readTimeoutMs,
-            route = CoreRoute.shared(coreUrl, coreUrlRemote))
-    }
-
-    /** До подключения нет получателя. Не обращаться к случайному компьютеру в сети. */
+    /** Базовый URL ядра, например http://192.168.1.10:8770. */
     var coreUrl: String
         get() = sp.getString(KEY_URL, DEFAULT_URL) ?: DEFAULT_URL
         set(value) = sp.edit().putString(KEY_URL, value).apply()
@@ -70,14 +46,8 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_AUTO, false)
         // commit, а не apply: сразу за записью службу могут убить.
         set(value) {
-            val edit = sp.edit().putBoolean(KEY_AUTO, value)
-            // Здесь же включение через плитку. Перезапуски сторожа сохраняют границу.
-            if (value && !autoStart) edit.putLong(KEY_ENABLED_AT, System.currentTimeMillis())
-            edit.commit()
+            sp.edit().putBoolean(KEY_AUTO, value).commit()
         }
-
-    val enabledAtMs: Long
-        get() = sp.getLong(KEY_ENABLED_AT, 0L)
 
     /**
      * Замечено: телефон не дал мосту подняться самому (см. WakeHealth).
@@ -125,25 +95,10 @@ class Prefs(context: Context) {
         get() = sp.getInt(KEY_CALLS_RANGE, 0)
         set(value) = sp.edit().putInt(KEY_CALLS_RANGE, value).apply()
 
-    /** Монитор службы хранит ссылку на слушателя до явного снятия подписки. */
-    fun watchCalls(changed: () -> Unit): () -> Unit {
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == null || key == KEY_CALLS || key == KEY_CALLS_RANGE ||
-                key == KEY_CALLS_FOLDER || key == KEY_URL || key == KEY_TOKEN) changed()
-        }
-        sp.registerOnSharedPreferenceChangeListener(listener)
-        return { sp.unregisterOnSharedPreferenceChangeListener(listener) }
-    }
-
-    /** Папка или непрерывный путь из полных названий папок. */
+    /** Подстрока пути к записям звонков в MediaStore. */
     var callsFolder: String
         get() = sp.getString(KEY_CALLS_FOLDER, DEFAULT_CALLS_FOLDER)?.takeIf { it.isNotBlank() } ?: DEFAULT_CALLS_FOLDER
         set(value) = sp.edit().putString(KEY_CALLS_FOLDER, value).apply()
-
-    fun setCallCounts(sent: Int, waiting: Int, errors: Int, checked: Long) {
-        sp.edit().putInt(KEY_CALLS_SENT, sent).putInt(KEY_CALLS_WAITING, waiting)
-            .putInt(KEY_CALLS_ERRORS, errors).putLong(KEY_CALLS_CHECKED, checked).apply()
-    }
 
     /** Итог последнего прохода: отправлено / ждёт / ошибок и когда. */
     var callsSent: Int
@@ -159,7 +114,7 @@ class Prefs(context: Context) {
         get() = sp.getLong(KEY_CALLS_CHECKED, 0L)
         set(value) = sp.edit().putLong(KEY_CALLS_CHECKED, value).apply()
 
-    /** Время последних данных карточек, учтённых для обновления виджета. */
+    /** До какого `analysed_at` (с) карточки уже показаны; null — точки отсчёта ещё нет. */
     var cardsSeenAt: Double?
         get() = sp.getString(KEY_CARDS_SEEN, null)?.toDoubleOrNull()
         set(value) = sp.edit().putString(KEY_CARDS_SEEN, value?.toString()).apply()
@@ -223,7 +178,7 @@ class Prefs(context: Context) {
         private const val KEY_REPORT_OK = "last_report_ok_at"
         private const val KEY_PENDANT_ALARM = "pendant_alarm"
         private const val KEY_REMINDERS = "reminders"
-        const val DEFAULT_URL = ""
+        const val DEFAULT_URL = "http://192.168.1.10:8770"
         const val DEFAULT_CALLS_FOLDER = "Call Recordings"
         private const val KEY_CALLS = "calls_enabled"
         private const val KEY_CALLS_AT = "calls_enabled_at"
@@ -246,7 +201,6 @@ class Prefs(context: Context) {
         private const val KEY_SELF_RAISED = "self_raised_at"
         private const val KEY_UID = "uid"
         private const val KEY_TOKEN = "api_token"
-        private const val KEY_ENABLED_AT = "enabled_at"
         private const val KEY_AUTO = "auto_start"
         private const val KEY_THEME = "theme_mode"
         private const val KEY_DYNAMIC = "dynamic_color"

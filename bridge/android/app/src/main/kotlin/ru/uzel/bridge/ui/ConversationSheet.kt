@@ -32,7 +32,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -47,7 +47,7 @@ fun ConversationSheet(vm: AppViewModel) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     val state = vm.detail
     val d = state.value
-    val res = LocalResources.current
+    val res = LocalContext.current.resources
     val scheme = MaterialTheme.colorScheme
     ModalBottomSheet(
         onDismissRequest = vm::closeConversation,
@@ -75,7 +75,7 @@ fun ConversationSheet(vm: AppViewModel) {
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    stringResource(R.string.conv_meta, c.duration, res.count(R.plurals.utterances, c.utterances), statusLabel(res, c.status)),
+                    stringResource(R.string.conv_meta, c.duration, c.utterances, statusLabel(res, c.status)),
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                     color = scheme.onSurfaceVariant,
                 )
@@ -98,15 +98,13 @@ fun ConversationSheet(vm: AppViewModel) {
                     }
                 }
             }
-            val tasks = d.tasks.filter { it.status in listOf("open", "delegated", "done") }
-            if (tasks.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.section_tasks), trailing = tasks.size.toString()) }
-                items(tasks, key = { "t" + it.id }) { TaskRow(it) {} }
+            if (d.tasks.isNotEmpty()) {
+                item { SectionHeader(stringResource(R.string.section_tasks), trailing = d.tasks.size.toString()) }
+                items(d.tasks, key = { "t" + it.id }) { TaskRow(it) {} }
             }
-            val facts = d.facts.filterNot { it.text.startsWith("◷ ") }
-            if (facts.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.section_facts), trailing = facts.size.toString()) }
-                items(facts, key = { "f" + it.id }) { FactRow(it) }
+            if (d.facts.isNotEmpty()) {
+                item { SectionHeader(stringResource(R.string.section_facts), trailing = d.facts.size.toString()) }
+                items(d.facts, key = { "f" + it.id }) { FactRow(it) }
             }
             if (!vm.transcriptShown) {
                 item {

@@ -47,12 +47,10 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.foundation.text.TextAutoSize
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ru.uzel.bridge.AppViewModel
@@ -65,11 +63,6 @@ import ru.uzel.bridge.core.ConversationCard
 import ru.uzel.bridge.core.FactItem
 import ru.uzel.bridge.core.TaskItem
 import ru.uzel.bridge.core.callCardView
-import ru.uzel.bridge.core.dayLog
-import ru.uzel.bridge.Tab
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.foundation.lazy.itemsIndexed
 import java.time.LocalDate
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -77,11 +70,6 @@ import java.time.LocalDate
 fun DayScreen(vm: AppViewModel) {
     val state = vm.day
     val feed = state.value
-    val log = remember(feed) { feed?.dayLog().orEmpty() }
-    val showShort = remember(vm.date) { mutableStateOf(false) }
-    val showSpeech = remember(vm.date) { mutableStateOf(false) }
-    val canRead = feed?.freshText == true && vm.date == LocalDate.now() && vm.configured
-    if (showSpeech.value && vm.configured && (canRead || vm.readingSpeech)) RecentSpeechSheet(vm) { showSpeech.value = false }
     PullToRefreshBox(
         isRefreshing = state.loading && feed != null,
         onRefresh = { vm.loadDay(force = true) },
@@ -92,93 +80,44 @@ fun DayScreen(vm: AppViewModel) {
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
         ) {
             item { DateBar(vm) }
-            state.error?.let { err ->
-                item {
-                    ErrorBanner(err, Modifier.padding(top = 8.dp))
-                    TextButton(onClick = { vm.loadDay() }, enabled = !state.loading, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.retry_day))
-                    }
-                }
+            state.error?.let { err -> item { ErrorBanner(err, Modifier.padding(top = 8.dp)) } }
+            if (vm.phoneCalls.isNotEmpty()) {
+                item { SectionHeader(stringResource(R.string.section_phone_calls), trailing = vm.phoneCalls.size.toString()) }
+                items(vm.phoneCalls, key = { "pc" + it.entry.callId }) { PhoneCallCard(vm, it) }
             }
-            val pendingCalls = vm.phoneCalls.filter {
-                val status = (vm.callRemote[it.entry.callId] as? CallRemote.Known)?.state?.status
-                status != "empty" && status != "analysed"
-            }
-            if (vm.bridgeWanted && vm.snapshot.waitingForBluetooth && vm.date == LocalDate.now()) {
+            if (feed == null) {
                 item {
-                    FilledTonalButton(onClick = { vm.tab = Tab.HOME }, modifier = Modifier.fillMaxWidth()) {
-                        Text(stringResource(R.string.day_radio_off))
-                    }
-                }
-            }
-            if (!vm.bridgeWanted && vm.date == LocalDate.now()) {
-                item {
-                    FilledTonalButton(onClick = { vm.tab = Tab.HOME }, modifier = Modifier.fillMaxWidth()) {
-                        val waiting = vm.snapshot.spooled
-                        Text(if (waiting == 0) stringResource(R.string.log_paused)
-                            else stringResource(R.string.queue_hint, waiting))
-                    }
-                }
-            }
-            if (canRead) item {
-                TextButton(onClick = { showSpeech.value = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.fresh_button))
-                }
-            }
-            if (feed == null && state.loading) {
-                item {
-                    Column(Modifier.fillMaxWidth().padding(48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        LoadingIndicator()
-                    }
-                }
-            } else if (feed != null && log.isEmpty()) {
-                item {
-                    EmptyState(Icons.Rounded.Forum, stringResource(R.string.log_none),
-                        stringResource(R.string.log_wait))
-                    if (feed.latest != feed.date && (feed.latest != null || vm.date == LocalDate.now())) {
-                        FilledTonalButton(onClick = vm::goLatest, modifier = Modifier.fillMaxWidth()) {
-                            Text(stringResource(if (feed.latest == null) R.string.log_week else R.string.log_latest))
+                    if (state.loading) {
+                        Column(Modifier.fillMaxWidth().padding(48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            LoadingIndicator()
                         }
                     }
                 }
+                return@LazyColumn
             }
-            if (log.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.log_events), trailing = log.size.toString()) }
-                itemsIndexed(log, key = { index, card -> "e-$index-${card.id}" }) { _, card ->
-                    ConversationRow(card, compact = true) { vm.openConversation(card.id) }
+            item { Totals(feed.conversations.size, feed.speech, feed.tasks.size, feed.facts.size) }
+            if (feed.conversations.isEmpty()) {
+                item {
+                    EmptyState(
+                        Icons.Rounded.Forum,
+                        stringResource(R.string.day_empty_title),
+                        stringResource(R.string.day_empty_text),
+                    )
                 }
             }
-            if (pendingCalls.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.section_phone_calls), trailing = pendingCalls.size.toString()) }
-                items(pendingCalls, key = { "pc" + it.entry.callId }) { PhoneCallCard(vm, it) }
+            if (feed.tasks.isNotEmpty()) {
+                item { SectionHeader(stringResource(R.string.section_tasks), trailing = feed.tasks.size.toString()) }
+                items(feed.tasks, key = { "t" + it.id }) { TaskRow(it) { id -> vm.openConversation(id) } }
             }
-            val rest = feed?.conversations.orEmpty().filter {
-                it.status !in listOf("closed", "thin", "empty", "noise") }
-            if (rest.isNotEmpty()) {
-                item { SectionHeader(stringResource(R.string.log_processing), trailing = rest.size.toString()) }
-                items(rest, key = { "pending" + it.id }) { card ->
+            if (feed.conversations.isNotEmpty()) {
+                item { SectionHeader(stringResource(R.string.section_conversations), trailing = feed.conversations.size.toString()) }
+                items(feed.conversations, key = { "c" + it.id }) { card ->
                     ConversationRow(card) { vm.openConversation(card.id) }
                 }
             }
-            val short = feed?.conversations.orEmpty().filter {
-                it.utterances > 0 && (it.status in listOf("thin", "noise") ||
-                    (it.status == "closed" && it.summary.isNullOrBlank()))
-            }
-            if (short.isNotEmpty()) {
-                item {
-                    TextButton(onClick = { showShort.value = !showShort.value }) {
-                        Text(stringResource(if (showShort.value) R.string.log_hide else R.string.log_short, short.size))
-                    }
-                }
-                if (showShort.value) items(short, key = { "short" + it.id }) { card ->
-                    ConversationRow(card) { vm.openConversation(card.id) }
-                }
-            }
-            if (feed?.agent in listOf("codex", "compatible")) {
-                item {
-                    val agent = if (feed?.agent == "codex") "Codex" else stringResource(R.string.fresh_custom_agent)
-                    Text(stringResource(R.string.log_agent, agent),
-                    modifier = Modifier.padding(vertical = 10.dp), style = MaterialTheme.typography.bodySmall) }
+            if (feed.facts.isNotEmpty()) {
+                item { SectionHeader(stringResource(R.string.section_facts), trailing = feed.facts.size.toString()) }
+                items(feed.facts, key = { "f" + it.id }) { FactRow(it) }
             }
         }
     }
@@ -315,12 +254,10 @@ private fun DateBar(vm: AppViewModel) {
                 Icon(Icons.Rounded.ChevronLeft, stringResource(R.string.prev_day))
             }
             Text(
-                if (compactPhone() && !today) vm.date.format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy"))
-                else dayTitle(LocalResources.current, vm.date),
-                style = MaterialTheme.typography.titleSmall,
-                autoSize = TextAutoSize.StepBased(10.sp, 15.sp),
+                dayTitle(LocalContext.current.resources, vm.date),
+                style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -365,9 +302,9 @@ private fun TotalPill(value: String, label: String, modifier: Modifier) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ConversationRow(card: ConversationCard, compact: Boolean = false, onClick: () -> Unit) {
+fun ConversationRow(card: ConversationCard, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val res = LocalResources.current
+    val res = LocalContext.current.resources
     val analysed = card.status == "closed" && card.summary != null
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(vertical = 5.dp)) {
         // Техническая колонка таймлайна.
@@ -381,7 +318,7 @@ fun ConversationRow(card: ConversationCard, compact: Boolean = false, onClick: (
                 fontWeight = FontWeight.Bold,
                 color = if (analysed) scheme.primary else scheme.onSurface,
             )
-            if (card.ended.isNotBlank() && card.ended != card.started) Text(
+            Text(
                 card.ended,
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                 color = scheme.onSurfaceVariant,
@@ -399,29 +336,26 @@ fun ConversationRow(card: ConversationCard, compact: Boolean = false, onClick: (
             Column(Modifier.padding(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (compact) stringResource(if (card.source == "call") R.string.log_call else R.string.log_pendant, card.id)
-                        else card.duration + " · " + statusLabel(res, card.status),
+                        card.duration + " · " + statusLabel(res, card.status),
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                         color = if (analysed) scheme.primary else scheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                }
-                if (!compact && (card.tasks > 0 || card.facts > 0)) {
-                    Spacer(Modifier.height(6.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (card.tasks > 0) CountBadge(res.count(R.plurals.tasks, card.tasks))
-                        if (card.facts > 0) CountBadge(res.count(R.plurals.facts, card.facts))
+                    if (card.tasks > 0) CountBadge(stringResource(R.string.badge_tasks, card.tasks))
+                    if (card.facts > 0) {
+                        Spacer(Modifier.size(6.dp))
+                        CountBadge(stringResource(R.string.badge_facts, card.facts))
                     }
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    card.summary ?: stringResource(R.string.no_summary, res.count(R.plurals.utterances, card.utterances)),
+                    card.summary ?: stringResource(R.string.no_summary, card.utterances),
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (card.summary != null) scheme.onSurface else scheme.onSurfaceVariant,
-                    maxLines = if (compact) 10 else 4,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (!compact && (card.tags.isNotEmpty() || card.participants.isNotEmpty())) {
+                if (card.tags.isNotEmpty() || card.participants.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         (card.participants + card.tags).take(6).forEach { Tag(it) }

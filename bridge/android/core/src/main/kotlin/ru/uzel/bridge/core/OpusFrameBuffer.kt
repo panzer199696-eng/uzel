@@ -8,9 +8,6 @@ import java.io.ByteArrayOutputStream
  */
 const val MAX_FRAME_BYTES = 65535
 
-/** Время последнего кадра из кулона. Повторная отправка его не меняет. */
-data class AudioBatch(val payload: ByteArray, val deviceTimeMs: Long)
-
 /**
  * Копит кадры Opus между отправками и отдаёт тело запроса для
  * `POST /ingest/opus` в формате `opus-frames/1`.
@@ -20,27 +17,7 @@ data class AudioBatch(val payload: ByteArray, val deviceTimeMs: Long)
 class OpusFrameBuffer {
     private val frames = ArrayList<ByteArray>()
     private var oldestAddMs: Long = -1
-    private var lastFrameAtMs: Long = 0
     private val lock = Any()
-    private var heardSinceConnect = false
-
-    /** Последний разрыв уже начавшегося потока. Номер пакета после обрыва может начаться с нуля. */
-    @Volatile var interruptedAtMs: Long = 0
-        private set
-
-    /** Обрывы потока после получения звука, независимо от счётчика пакетов кулона. */
-    @Volatile var interruptions: Int = 0
-        private set
-
-    /** Не объединять звук до разрыва и после него одной меткой времени. */
-    fun connectionLost(atMs: Long): AudioBatch? = synchronized(lock) {
-        if (heardSinceConnect) {
-            interruptions++
-            interruptedAtMs = atMs
-        }
-        heardSinceConnect = false
-        drainBatch()
-    }
 
     /** Сколько кадров отброшено из-за превышения длины. */
     var droppedOversized: Int = 0
@@ -51,16 +28,14 @@ class OpusFrameBuffer {
         get() = synchronized(lock) { frames.size }
 
     /** Добавляет кадр. Пустые кадры игнорируются, длиннее 65535 — отбрасываются. */
-    fun add(frame: ByteArray, capturedAtMs: Long = System.currentTimeMillis()) {
+    fun add(frame: ByteArray) {
         synchronized(lock) {
             if (frame.isEmpty()) return
             if (frame.size > MAX_FRAME_BYTES) {
                 droppedOversized++
                 return
             }
-            if (frames.isEmpty()) oldestAddMs = capturedAtMs
-            heardSinceConnect = true
-            lastFrameAtMs = capturedAtMs
+            if (frames.isEmpty()) oldestAddMs = System.currentTimeMillis()
             frames.add(frame)
         }
     }
@@ -81,15 +56,13 @@ class OpusFrameBuffer {
      * Упаковывает накопленное в формат `opus-frames/1` и очищает буфер.
      * `null`, если сливать нечего.
      */
-    fun drain(): ByteArray? = drainBatch()?.payload
-
-    fun drainBatch(): AudioBatch? {
+    fun drain(): ByteArray? {
         synchronized(lock) {
             if (frames.isEmpty()) return null
             val body = packFrames(frames)
             frames.clear()
             oldestAddMs = -1
-            return AudioBatch(body, lastFrameAtMs)
+            return body
         }
     }
 }
